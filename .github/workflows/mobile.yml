@@ -1,18 +1,19 @@
-name: Mobile (APK + IPA)
+name: Build All (Windows + APK + IPA)
 
-# 一次运行同时产出 Android APK 与 iOS 未签名 IPA，两个包来自同一个 commit，
-# 保证"改完代码两端同步"。不需要任何签名 secret：
-#   - Android：debug 签名（可直接侧载；与官方 release 签名不同，安装前需卸载官方版）
+# 一次运行产出 Windows 安装包 + Android APK + iOS 未签名 IPA，
+# 三个包来自**同一个 commit**，从根上避免「安卓是新的、桌面还是旧的」。
+#   - Windows：MSVC 构建，exe 自带 WebView2，附带更新签名 .sig
+#   - Android：debug 签名（可直接侧载；与 release 签名不同，装前先卸载旧版）
 #   - iOS：未签名生产包（TrollStore / AltStore / 轻松签 等自签安装）
 #
-# 用法：Actions → Mobile (APK + IPA) → Run workflow
-# 产物：本次运行的 Artifacts 里下载 android-debug / ios-unsigned
+# 用法：Actions → Build All (Windows + APK + IPA) → Run workflow
+# 产物：Artifacts 里 windows-x64 / android-apk / ios-unsigned
 
 on:
   workflow_dispatch:
 
 concurrency:
-  group: mobile-${{ github.ref }}
+  group: build-all-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -146,5 +147,63 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ios-unsigned
+          path: artifacts/*
+          if-no-files-found: error
+
+  # ================= Windows x64：NSIS 安装包 + 便携包 =================
+  windows:
+    name: Windows x64 (setup + portable)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: windows-x64
+
+      - run: pnpm install --frozen-lockfile
+
+      # MSVC：WebView2Loader 静态链接，exe 自包含，不需要额外 dll
+      - name: 构建（NSIS 安装包 + 便携包）
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --config src-tauri/tauri.windows.conf.json
+
+      - name: 收集产物
+        shell: pwsh
+        run: |
+          $v = node -p "require('./src-tauri/tauri.conf.json').version"
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not $setup) { throw "没有找到 NSIS 安装包" }
+          Copy-Item $setup.FullName "artifacts/黄果短剧_${v}_x64-setup.exe"
+          if (Test-Path "$($setup.FullName).sig") {
+            Copy-Item "$($setup.FullName).sig" "artifacts/黄果短剧_${v}_x64-setup.exe.sig"
+          }
+
+          $bin = "src-tauri/target/release/huangguo-client.exe"
+          if (-not (Test-Path $bin)) {
+            $bin = (Get-ChildItem "src-tauri/target/release" -Filter *.exe | Select-Object -First 1).FullName
+          }
+          Copy-Item $bin "artifacts/黄果短剧.exe"
+          Compress-Archive -Path "artifacts/黄果短剧.exe" -DestinationPath "artifacts/黄果短剧_${v}_x64-portable.zip" -Force
+          Remove-Item "artifacts/黄果短剧.exe"
+
+          Get-ChildItem artifacts | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
           path: artifacts/*
           if-no-files-found: error
