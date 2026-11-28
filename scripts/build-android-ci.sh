@@ -37,5 +37,15 @@ rm -rf src-tauri/gen/android/app/build/outputs/apk
 
 APK="$(find src-tauri/gen/android/app/build/outputs/apk/arm64 -name '*.apk' | head -n1)"
 test -n "$APK"
+
+# 诊断：确认产物到底是用哪把 key 签的（用来和本地核对）
+APKSIGNER="$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/apksigner 2>/dev/null | head -n1)"
+if [ -n "${APKSIGNER:-}" ]; then
+  "$APKSIGNER" verify --print-certs "$APK" | grep -i "certificate SHA-256" || true
+fi
+echo "[keystore] $HOME/.android/debug.keystore"
+ls -l "$HOME/.android/debug.keystore" || true
+keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android 2>/dev/null | grep -i "SHA256:" || true
+
 cp "$APK" "artifacts/黄果短剧_${V}_arm64_debug.apk"
 ls -lh artifacts
