@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# CI 用安卓打包：只出 arm64 + strip，避免产出 190MB 的 universal debug 包。
+# 前置：
+#   - 已 `pnpm tauri android init --ci`
+#   - 已恢复固定 debug keystore 到 ~/.android/debug.keystore（保证和本地同签名，能覆盖安装）
+#   - 环境变量 NDK_HOME 指向 NDK
+set -euo pipefail
+
+V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+mkdir -p artifacts
+
+# 1) 用 tauri CLI 编 Rust .so（顺带会产出一个 universal APK，这里不用它）
+pnpm tauri android build --apk --debug --target aarch64
+
+SO_SRC="src-tauri/target/aarch64-linux-android/debug/libhuangguo_client_lib.so"
+SO_DST="src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libhuangguo_client_lib.so"
+test -f "$SO_SRC"
+mkdir -p "$(dirname "$SO_DST")"
+
+LLVM_STRIP="${NDK_HOME:-}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+if [ -x "$LLVM_STRIP" ]; then
+  echo "[strip] $SO_SRC -> $SO_DST"
+  "$LLVM_STRIP" --strip-unneeded -o "$SO_DST" "$SO_SRC"
+else
+  echo "[strip] llvm-strip 不存在，直接 copy"
+  cp -f "$SO_SRC" "$SO_DST"
+fi
+ls -lh "$SO_DST"
+
+# 2) 直接驱动 gradle：跳过 tauri 的 rustBuild（那步需要 dev server 的 addr 文件）
+rm -rf src-tauri/gen/android/app/build/outputs/apk
+(
+  cd src-tauri/gen/android
+  ./gradlew assembleDebug --no-daemon \
+    -x rustBuildArmDebug -x rustBuildArm64Debug -x rustBuildX86Debug -x rustBuildX86_64Debug
+)
+
+APK="$(find src-tauri/gen/android/app/build/outputs/apk/arm64 -name '*.apk' | head -n1)"
+test -n "$APK"
+cp "$APK" "artifacts/黄果短剧_${V}_arm64_debug.apk"
+ls -lh artifacts

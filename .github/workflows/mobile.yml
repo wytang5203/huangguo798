@@ -60,19 +60,23 @@ jobs:
       - name: 生成 Android 工程
         run: pnpm tauri android init --ci
 
-      - name: 编译 debug APK (arm64)
-        run: pnpm tauri android build --apk --debug --target aarch64
-
-      - name: 收集 APK
+      # 固定 debug keystore：runner 每次现场生成的 keystore 与本地不同，
+      # 会导致「CI 的包装不到手机上已装的旧版本上」（签名冲突）。
+      # 统一用同一份，签名一致，可以一直覆盖安装。
+      - name: 恢复固定 debug keystore
+        env:
+          KS_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
-          mkdir -p artifacts
-          V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          # flavor 目录随 tauri/ndk 版本会变（arm64 / universal …），不要写死
-          APK="$(find src-tauri/gen/android/app/build/outputs/apk -name 'app-*-debug.apk' | head -n1)"
-          test -n "$APK"
-          ABI="$(basename "$APK" | sed -E 's/^app-(.*)-debug\.apk$/\1/')"
-          cp "$APK" "artifacts/黄果短剧_${V}_${ABI}_debug.apk"
-          ls -lh artifacts
+          if [ -n "${KS_B64:-}" ]; then
+            mkdir -p "$HOME/.android"
+            echo "$KS_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            ls -l "$HOME/.android/debug.keystore"
+          else
+            echo "::warning::未配置 ANDROID_DEBUG_KEYSTORE_B64，将使用 runner 临时 keystore（不能覆盖安装本地包）"
+          fi
+
+      - name: 编译 debug APK（arm64 + strip）
+        run: bash scripts/build-android-ci.sh
 
       - uses: actions/upload-artifact@v4
         with:
