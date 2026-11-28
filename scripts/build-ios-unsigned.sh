@@ -47,7 +47,11 @@ xcodebuild build \
   TOOLCHAIN_DIR="$XCODE_TOOLCHAIN" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 
-APP="$ROOT/build_output/Build/Products/release-iphoneos/HGhub.app"
+# .app 名字跟 tauri.conf.json 的 productName 走（现在叫「黄果短剧」），
+# 不能再写死 HGhub.app，否则 PlistBuddy 读不到 Info.plist 直接退出。
+PRODUCT_NAME="$(node -p "require('./src-tauri/tauri.conf.json').productName")"
+APP="$ROOT/build_output/Build/Products/release-iphoneos/${PRODUCT_NAME}.app"
+echo "app bundle: $APP"
 EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
 test -s "$APP/$EXECUTABLE"
 file "$APP/$EXECUTABLE" | grep 'Mach-O.*arm64'
