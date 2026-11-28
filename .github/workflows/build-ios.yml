@@ -109,12 +109,14 @@ jobs:
           2. **AltStore / SideStore / Sideloadly**：使用个人 Apple ID 自签安装。
           3. **轻松签（ESign）/ 牛蛙助手 / Feather / 全能签**：导入证书签名后直接安装。"
 
+          # 注意：不能用 --latest。桌面端自动更新取的是 releases/latest/.../latest.json，
+          # 那个 latest 必须是 Windows 发布（release-windows.yml）打出来的，否则清单会 404。
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" artifacts/*.ipa --clobber
-            gh release edit "$TAG" --title "黄果短剧 v${V}-ios" --notes "$NOTES" --prerelease=false --latest
+            gh release edit "$TAG" --title "黄果短剧 v${V}-ios" --notes "$NOTES" --prerelease=false --latest=false
           else
             gh release create "$TAG" artifacts/*.ipa \
               --title "黄果短剧 v${V}-ios" \
               --notes "$NOTES" \
-              --latest
+              --latest=false
           fi

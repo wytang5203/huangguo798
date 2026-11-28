@@ -1,0 +1,120 @@
+name: Release Windows x64
+
+# 只想发 Windows + iOS 时的 Windows 侧发布流程：
+# 打 tag（v1.2.3-win）→ 编译签名 → 创建 Release → 附带 latest.json（应用内自动更新清单）。
+# 不再走 release.yml（那套会连 macOS / Linux / ARM64 一起编，我们用不上）。
+on:
+  push:
+    tags:
+      - "v*-win"
+  workflow_dispatch:
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: "true"
+
+jobs:
+  windows:
+    name: Build & Release Windows x64
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解析版本与 tag
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            V="${GITHUB_REF_NAME#v}"; V="${V%-win}"; TAG="$GITHUB_REF_NAME"
+          else
+            V="$(node -p "require('./src-tauri/tauri.conf.json').version")"; TAG="v${V}-win"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$V tag=$TAG"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - run: pnpm install --frozen-lockfile
+
+      # MSVC 工具链：WebView2Loader 静态链接，exe 自包含
+      - name: 构建（NSIS + 更新签名）
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --config src-tauri/tauri.windows.conf.json
+
+      - name: 收集产物 + 生成 latest.json
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          $v = $env:VERSION
+          $tag = $env:TAG
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not $setup) { throw "没有找到 NSIS 安装包" }
+          $sigPath = "$($setup.FullName).sig"
+          if (-not (Test-Path $sigPath)) { throw "没有生成 .sig，检查 TAURI_SIGNING_PRIVATE_KEY 是否配置" }
+
+          # 更新包用 ASCII 文件名，避免中文在 Release 资源 URL 里的编码问题
+          $assetName = "huangguo_${v}_x64-setup.exe"
+          Copy-Item $setup.FullName "artifacts/$assetName"
+          Copy-Item $sigPath "artifacts/$assetName.sig"
+
+          $bin = "src-tauri/target/release/huangguo-client.exe"
+          if (-not (Test-Path $bin)) { $bin = (Get-ChildItem "src-tauri/target/release" -Filter *.exe | Select-Object -First 1).FullName }
+          Compress-Archive -Path $bin -DestinationPath "artifacts/huangguo_${v}_x64-portable.zip" -Force
+
+          $sig = (Get-Content $sigPath -Raw).Trim()
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$assetName"
+          $latest = [ordered]@{
+            version  = $v
+            notes    = "黄果短剧 $v"
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{ signature = $sig; url = $url }
+            }
+          }
+          $latest | ConvertTo-Json -Depth 6 | Set-Content "artifacts/latest.json" -Encoding utf8
+          Get-Content "artifacts/latest.json"
+          Get-ChildItem artifacts | Select-Object Name, Length
+
+      - name: 发布 Release（含 latest.json）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          NOTES="## 黄果短剧 v${VERSION} · Windows x64
+
+          - NSIS 安装包：\`huangguo_${VERSION}_x64-setup.exe\`（自动更新用这个名字）
+          - 免安装版：\`huangguo_${VERSION}_x64-portable.zip\`
+          - \`latest.json\` 是应用内自动更新的清单，放在本 Release 里，客户端会从这里取。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+            gh release edit "$TAG" --title "黄果短剧 v${VERSION} · Windows" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "黄果短剧 v${VERSION} · Windows" \
+              --notes "$NOTES" \
+              --latest
+          fi
