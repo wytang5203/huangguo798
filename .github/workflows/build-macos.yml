@@ -1,9 +1,9 @@
 name: Build macOS Release
 
+# 我们只发 Windows + iOS，macOS 不再跟随 main 自动构建（每次 push 都编一遍太浪费）。
+# 需要时在 Actions 页手动 Run workflow。
 on:
   workflow_dispatch:
-  push:
-    branches: ["main"]
 
 jobs:
   macos:
