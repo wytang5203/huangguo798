@@ -27,7 +27,29 @@ else
 fi
 ls -lh "$SO_DST"
 
-# 2) 直接驱动 gradle：跳过 tauri 的 rustBuild（那步需要 dev server 的 addr 文件）
+# 2) 显式指定 debug 签名用的 keystore。
+#    不能依赖 AGP 的默认行为：CI 上它会自己现生成一把 key，导致每次包签名都不同、装不上去。
+if [ -n "${HG_DEBUG_KEYSTORE:-}" ] && [ -f "$HG_DEBUG_KEYSTORE" ]; then
+  echo "[sign] 显式使用 $HG_DEBUG_KEYSTORE"
+  cat >> src-tauri/gen/android/app/build.gradle.kts <<'KOT'
+
+// ---- injected by scripts/build-android-ci.sh ----
+android {
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file(System.getenv("HG_DEBUG_KEYSTORE"))
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+}
+KOT
+else
+  echo "[sign] 警告：HG_DEBUG_KEYSTORE 未设置，将用 AGP 默认（签名不稳定）"
+fi
+
+# 3) 直接驱动 gradle：跳过 tauri 的 rustBuild（那步需要 dev server 的 addr 文件）
 rm -rf src-tauri/gen/android/app/build/outputs/apk
 (
   cd src-tauri/gen/android

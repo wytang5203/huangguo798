@@ -86,7 +86,9 @@ jobs:
           keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android 2>/dev/null | grep -i "SHA256:" || true
 
       - name: 编译 debug APK（arm64 + strip）
-        run: bash scripts/build-android-ci.sh
+        run: |
+          export HG_DEBUG_KEYSTORE="$HOME/.android/debug.keystore"
+          bash scripts/build-android-ci.sh
 
       - uses: actions/upload-artifact@v4
         with:
