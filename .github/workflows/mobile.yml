@@ -67,13 +67,23 @@ jobs:
         env:
           KS_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
         run: |
-          if [ -n "${KS_B64:-}" ]; then
-            mkdir -p "$HOME/.android"
-            echo "$KS_B64" | base64 -d > "$HOME/.android/debug.keystore"
-            ls -l "$HOME/.android/debug.keystore"
-          else
+          if [ -z "${KS_B64:-}" ]; then
             echo "::warning::未配置 ANDROID_DEBUG_KEYSTORE_B64，将使用 runner 临时 keystore（不能覆盖安装本地包）"
+            exit 0
           fi
+          env | grep -i '^ANDROID' || true
+          # AGP 找 debug keystore 的路径取决于 ANDROID_SDK_HOME / ANDROID_USER_HOME，
+          # 只写 $HOME 不够（runner 上 ANDROID_SDK_HOME 往往有值，会在那里现生成一把新 key，
+          # 表现为「每次 CI 的包签名都不一样，装不上去」）。全部候选位置都写一份。
+          restore() {
+            mkdir -p "$1"
+            echo "$KS_B64" | base64 -d > "$1/debug.keystore"
+            echo "  -> $1/debug.keystore ($(stat -c%s "$1/debug.keystore") bytes)"
+          }
+          restore "$HOME/.android"
+          [ -n "${ANDROID_SDK_HOME:-}" ] && restore "$ANDROID_SDK_HOME/.android"
+          [ -n "${ANDROID_USER_HOME:-}" ] && restore "$ANDROID_USER_HOME"
+          keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android 2>/dev/null | grep -i "SHA256:" || true
 
       - name: 编译 debug APK（arm64 + strip）
         run: bash scripts/build-android-ci.sh
