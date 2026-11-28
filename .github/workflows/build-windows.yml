@@ -2,11 +2,9 @@ name: Build Windows x64
 
 # 只打 Windows x64（NSIS 安装包 + 免安装便携包），手动触发。
 # 为什么单开一个：release.yml 的 workflow_dispatch 会把 macOS/Linux/iOS 一起编，只想出 Windows 包时太慢。
+# 只出产物、不发 Release。tag 触发交给 release-windows.yml，避免同一个 tag 跑两遍。
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*-win"
 
 jobs:
   windows:

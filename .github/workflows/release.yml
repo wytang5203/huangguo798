@@ -1,9 +1,11 @@
 name: Release
 
-# 打 tag（v1.2.3）即自动编译全平台安装包、生成 latest.json 并发布统一 Release；也可以在 Actions 页手动跑一次只出产物。
+# 打 tag（v1.2.3-all）即自动编译全平台安装包、生成 latest.json 并发布统一 Release；也可以在 Actions 页手动跑一次只出产物。
+# 注意：tag 必须带 -all 后缀。以前是 v* 通配，会把 v1.2.3-win / v1.2.3-ios 也一起触发，
+# 导致只想发 Windows/iOS 时连带编 macOS/Linux/ARM64。
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*-all"]
   workflow_dispatch:
 
 concurrency:
