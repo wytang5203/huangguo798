@@ -10,7 +10,6 @@ import Profile from "./pages/Profile";
 import SettingsPage from "./pages/Settings";
 import Feed from "./components/Feed";
 import { PostsPage, PostDetail } from "./pages/Posts";
-import LoginModal from "./components/LoginModal";
 import UpdateCenter from "./components/UpdateCenter";
 import { ToastHost } from "./components/ui";
 import { DesktopRail, DesktopTitleBar } from "./components/DesktopChrome";
@@ -36,7 +35,13 @@ function TabBar() {
     <nav className="hg-tabbar absolute bottom-0 inset-x-0 z-30"
       style={{
         paddingBottom: "var(--sab, 0px)",
-        background: lightBar ? "rgba(250, 250, 250, .97)" : overVideo ? "#000000" : "#141414",
+        /* 首页是沉浸视频：底栏不再铺一条纯黑实心条（会把视频底边切掉一块），
+           改成「透明 → 底部压深」的渐变，视频一直延伸到底，文字浮在上面。 */
+        background: lightBar
+          ? "rgba(250, 250, 250, .97)"
+          : overVideo
+            ? "linear-gradient(0deg, rgba(0,0,0,.82) 0%, rgba(0,0,0,.42) 58%, transparent 100%)"
+            : "#141414",
         borderTop: lightBar ? "1px solid rgba(0,0,0,.08)" : overVideo ? "none" : "1px solid rgba(255,255,255,.07)",
         boxShadow: lightBar ? "0 -2px 14px rgba(0,0,0,.05)" : "none",
       }}>
@@ -279,11 +284,8 @@ export default function App() {
   return (
     <>
       {isMobile ? <MobileShell /> : <DesktopShell />}
-      <LoginModal />
       <UpdateCenter />
       <ToastHost />
-      {/* 登录遮罩键盘处理占位 */}
-      {loginOpen && <div className="hidden" onClick={() => setLoginOpen(false)} />}
     </>
   );
 }

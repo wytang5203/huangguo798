@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { api, cover, fmt, fmtTime, isMobile } from "../api";
+import { api, cover, fmt, fmtTime, isMobile, withTimeout } from "../api";
 import type { Detail, Episode, Post, VideoCard } from "../types";
 import { useStore } from "../store";
 import { Avatar, Img, Sheet } from "./ui";
@@ -13,6 +13,9 @@ import {
   IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
 } from "../icons";
+
+/** 单条播放地址请求的 UI 侧超时：超过就当作失败（会先静默重试一次再报错）。 */
+const PLAY_TIMEOUT_MS = 20000;
 
 type Props = {
   videoIds: number[];
@@ -27,20 +30,27 @@ type Props = {
   /** 从观看记录续播：起始集数与秒数 */
   startEp?: number;
   startTime?: number;
+  /** 封面/标题兜底数据源：id → VideoCard。Home 传入卡片列表映射，
+   *  详情接口未回来前用它的 cover/title 渲染，避免只剩黑图。 */
+  cardsMap?: Record<number, VideoCard>;
 };
 
-export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime }: Props) {
+export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime, cardsMap }: Props) {
   const store = useStore();
-  const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen } = store;
+  const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory } = store;
   const isDesktop = !isMobile;
 
   const boxRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<VideoHandle>(null);
+  /** 主动退出全屏的时间戳：用来挡住「刚退出、设备还没转正就又被自动全屏」 */
+  const fsExitAtRef = useRef(0);
   const [index, setIndex] = useState(startIndex);
   const [epMap, setEpMap] = useState<Record<number, number>>(() => (startEp ? { [videoIds[startIndex]]: startEp } : {}));
   const [details, setDetails] = useState<Record<number, Detail>>({});
   const [playUrls, setPlayUrls] = useState<Record<string, string>>({});
-  const [cards] = useState<Record<number, VideoCard>>({});
+  /** 外部传入的封面兜底数据（Home 的 VideoCard 自带 cover/title）。
+   *  详情接口慢/失败时优先用它渲染封面，避免整页只剩一张黑图。 */
+  const cards = cardsMap || {};
   const [posts, setPosts] = useState<Record<number, Post>>({});
 
   const [time, setTime] = useState(0);
@@ -175,7 +185,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       }
     : {
         title: detail?.title || cards[curId]?.title || "",
-        cover: detail?.cover || cards[curId]?.cover || "",
+        cover: cards[curId]?.cover || detail?.cover || "",
         desc: detail?.description || "",
         author: detail?.author?.name || "黄果短剧",
         authorId: detail?.author?.id || -1,
@@ -203,9 +213,11 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const barProgress = barPct ?? (duration ? time / duration : 0);
   /* 是否为横屏视频（16:9 等宽大于高） */
   const isLandscapeVideo = vsize.w > vsize.h && vsize.h > 0;
-  /* 仅当「全屏 + 横屏视频 + 手机系统视口尚未横过来 (!vpLandscape)」时才用 CSS 旋转 90° 兜底；
-     一旦系统屏幕已经横过来了 (vpLandscape === true)，不再叠加 CSS 旋转，彻底解决手机横置后视频反而竖过去的问题！ */
-  const rotated = !isDesktop && fs && isLandscapeVideo && !vpLandscape;
+  /* 【不要再对视频做 CSS 旋转】安卓 WebView 里 <video> 走硬件合成层，
+     给它的祖先加 rotate(90deg) 会让画面直接变黑（点「横屏全屏」黑屏就是这么来的）。
+     横屏改为「真·自动转屏」：invoke('set_orientation') → Rust 侧 JNI 调
+     Activity.setRequestedOrientation(SENSOR_LANDSCAPE)，由系统把屏幕转过去。 */
+  const rotated = false;
 
   /* 借鉴 stclock1988/hghub-ios (PlayerView.swift keepPlayingThroughTransition)：
      iOS 在横竖屏几何旋转或全屏视图层级切换期间，系统底层 AVPlayer / WebKit 视频层可能被短暂挂起暂停。
@@ -239,8 +251,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       const isLand = window.innerWidth > window.innerHeight;
       setVpLandscape((prev) => {
         if (prev !== isLand && active) {
-          setFs(isLand);
-          keepPlayingThroughTransition();
+          // 刚主动退出全屏时不因「还横着」立刻再进去（系统方向回正要一点时间）
+          const justExited = Date.now() - fsExitAtRef.current < 1200;
+          if (!(isLand && justExited)) {
+            setFs(isLand);
+            keepPlayingThroughTransition();
+          }
         }
         return isLand;
       });
@@ -253,25 +269,33 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     };
   }, [isDesktop, active, setFs, keepPlayingThroughTransition]);
 
-  /* 进入 / 退出全屏：对横屏视频直接调用原生屏幕方向切换，让手机系统界面真正横过来 */
+  /* 进入 / 退出全屏：横屏视频走「真·自动转屏」。
+     安卓 WebView 不支持 screen.orientation.lock()，所以交给原生命令
+     set_orientation（Rust 侧 JNI 调 Activity.setRequestedOrientation）。
+     注意：这里绝不能再给视频加 CSS 旋转 —— 安卓上那会让视频层直接黑屏。 */
   const enterFs = useCallback(() => {
     keepPlayingThroughTransition();
     setClean(false);
     setFs(true);
-    if (isLandscapeVideo) {
-      invoke("set_orientation", { landscape: true }).catch(() => {});
-      try {
-        (screen.orientation as unknown as { lock?: (o: string) => Promise<void> })?.lock?.("landscape")?.catch(() => {});
-      } catch { /* ignore */ }
-    }
+    if (!isLandscapeVideo) return;
+    invoke("set_orientation", { landscape: true }).catch(() => {});
   }, [isLandscapeVideo, setClean, setFs, keepPlayingThroughTransition]);
 
   const exitFs = useCallback(() => {
     keepPlayingThroughTransition();
+    fsExitAtRef.current = Date.now();
     setClean(false);
     setFs(false);
+    // 退出必须显式转竖屏：用「恢复系统默认」在关闭了自动旋转的手机上会一直横着。
     invoke("set_orientation", { landscape: false }).catch(() => {});
-    try { screen.orientation?.unlock?.(); } catch { /* ignore */ }
+    // 转回竖屏后（约 0.9s）再把方向锁放开，让手机重新可以自由旋转 ——
+    // 否则 App 会一直被锁在竖屏，物理横置手机就不会自动进全屏了。
+    window.setTimeout(() => {
+      if (window.innerWidth <= window.innerHeight) {
+        invoke("set_orientation", { landscape: false, unlock: true }).catch(() => {});
+      }
+    }, 900);
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   }, [setClean, setFs, keepPlayingThroughTransition]);
 
   /* 全屏状态下若视频宽高刚加载出来且为横屏，自动补发一次横屏指令 */
@@ -281,9 +305,16 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     }
   }, [isDesktop, fs, isLandscapeVideo]);
 
+  /* index 的镜像：下面校准 scrollTop 时要读它，但不能把 index 写进依赖。
+     一旦依赖 index，每滑过半屏就强制 scrollTop = index * clientHeight，
+     会把用户的手势/惯性直接改写，WebView 上表现成「滑不动、只停在一张图上」。 */
+  const indexRef = useRef(index);
+  indexRef.current = index;
+
   /* 全屏切换或视口旋转后校准滚动容器 scrollTop：
      - 进入全屏时非当前项已隐藏，当前项位于顶部 scrollTop = 0；
-     - 退出全屏回到竖屏列表时，立即将 scrollTop 重新对齐到 index * clientHeight，防止错位到其它视频封面。 */
+     - 退出全屏 / 旋转回竖屏后，立即把 scrollTop 重新对齐到 index * clientHeight，防止错位到其它视频封面。
+     翻页过程中的定位交给原生 scroll-snap，这里只在布局形态变化时校准一次。 */
   useEffect(() => {
     const el = boxRef.current;
     if (!el) return undefined;
@@ -294,7 +325,11 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     const syncScroll = () => {
       const box = boxRef.current;
       if (!box || fs) return;
-      box.scrollTop = index * (box.clientHeight || 1);
+      const h = box.clientHeight || 0;
+      // 高度还没量出来（隐藏 tab / 首帧布局未完成）时绝不能兜底成 1px：
+      // 那会把 scrollTop 写成 0，onScroll 再把 index 算回 0，等于把列表钉在第一条。
+      if (!h) return;
+      box.scrollTop = indexRef.current * h;
     };
     syncScroll();
     const raf = requestAnimationFrame(syncScroll);
@@ -305,14 +340,15 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
-  }, [fs, vpLandscape, index]);
+  }, [fs, vpLandscape]);
 
   /* 滚动定位（全屏或缩放手势期间锁定索引，避免容器尺寸变化误触发翻页） */
   const onScroll = useCallback(() => {
     if (fs || pinchRef.current) return;
     const el = boxRef.current;
     if (!el) return;
-    const h = el.clientHeight || 1;
+    const h = el.clientHeight || 0;
+    if (!h) return; // 布局未就绪时不做索引换算，避免把 index 误算成 0
     const i = Math.max(0, Math.min(videoIds.length - 1, Math.round(el.scrollTop / h)));
     setIndex((prev) => (prev === i ? prev : i));
     if (onNearEnd && i >= videoIds.length - 3) onNearEnd();
@@ -325,13 +361,21 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     el.scrollTo({ top: next * el.clientHeight, behavior: "smooth" });
   }, [index, videoIds.length]);
 
-  /* 初始定位 */
+  /* 初始定位（高度未就绪时重试几帧，不要用 1px 兜底把位置算错） */
   useEffect(() => {
-    const el = boxRef.current;
-    if (!el) return;
-    const raf = requestAnimationFrame(() => {
-      el.scrollTop = startIndex * (el.clientHeight || 1);
-    });
+    let raf = 0;
+    let tries = 0;
+    const place = () => {
+      const el = boxRef.current;
+      if (!el) return;
+      const h = el.clientHeight || 0;
+      if (!h) {
+        if (tries++ < 20) raf = requestAnimationFrame(place);
+        return;
+      }
+      el.scrollTop = startIndex * h;
+    };
+    raf = requestAnimationFrame(place);
     return () => cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -360,20 +404,34 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kind, index, videoIds]);
 
-  /* 拉播放地址 */
+  /* 拉播放地址（带超时 + 首次静默重试一次） */
   useEffect(() => {
-    if (!curId) return;
-    if (playUrls[playKey]) return;
+    if (!curId) return undefined;
+    if (playUrls[playKey]) return undefined;
     let alive = true;
-    api.play(curId, curEp)
+    let retryTimer: number | undefined;
+    withTimeout(api.play(curId, curEp), PLAY_TIMEOUT_MS, "获取播放地址超时")
       .then((info) => {
         if (!alive) return;
         if (!info?.video_url) throw new Error("暂无播放地址");
         setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
         addHistory(curId, curEp);
       })
-      .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
-    return () => { alive = false; };
+      .catch((e) => {
+        if (!alive) return;
+        const message = (e as Error).message || "取播放地址失败";
+        // 首次失败先静默重试一次（线路偶发抖动很常见），仍失败才把错误显示出来。
+        // 期间界面保持「正在加载播放地址」，而不是停在一张封面上让人以为卡死。
+        if (playTry < 1) {
+          retryTimer = window.setTimeout(() => { if (alive) setPlayTry((n) => n + 1); }, 1200);
+          return;
+        }
+        setErr(message);
+      });
+    return () => {
+      alive = false;
+      if (retryTimer) window.clearTimeout(retryTimer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [curId, curEp, playTry]);
 
@@ -385,16 +443,14 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     setZoom({ scale: 1, x: 0, y: 0, gesturing: false });
   }, [playKey]);
 
-  /* 进出全屏时复位双指缩放并校准滚动条位置 */
+  /* 进出全屏时复位双指缩放。
+     滚动位置不在这里校准：上面那个 effect 已经统一处理，两处同时写 scrollTop 会互相打架
+     （这里还带 `|| 1` 兜底，高度为 0 时会把列表钉回第一条）。 */
   useEffect(() => {
     setZoom({ scale: 1, x: 0, y: 0, gesturing: false });
-    if (!fs && boxRef.current) {
-      const el = boxRef.current;
-      requestAnimationFrame(() => {
-        el.scrollTop = index * (el.clientHeight || 1);
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // 兜底：只要退出 App 内全屏（含用安卓返回键退的），也一并退出文档全屏，
+    // 否则会停在「浏览器全屏 + 正常布局」这种半吊子状态。
+    if (!fs && document.fullscreenElement) document.exitFullscreen().catch(() => {});
   }, [fs]);
 
   /* 音量/静音同步 */
@@ -733,7 +789,9 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     } catch { toast("画中画开启失败", "info"); }
   };
 
-  const requireLogin = () => { if (!user) { setLoginOpen(true); return false; } return true; };
+  /* 登录入口已下线：点赞/收藏只记本地 + 尽力同步服务端，
+     不再拦「请先登录」，也不弹登录框。 */
+  const requireLogin = () => true;
 
   const onLike = () => {
     if (!curId) return;
@@ -852,14 +910,18 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     </div>
                   )}
 
-                  {/* 暂停 / 缓冲 / 报错恢复 */}
+                  {/* 暂停 / 缓冲 / 报错恢复
+                      暂停时给一个可点的播放按钮：默认改成有声播放后，部分 WebView 会
+                      拒绝「带声音的自动播放」，此时画面停在首帧，用户点一下就能播（并带声音）。 */}
                   {paused && !err && (
-                    <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
+                    <button type="button" aria-label="播放"
+                      onClick={() => videoRef.current?.play()}
+                      className="absolute inset-0 z-10 flex items-center justify-center pressable">
                       <span className="w-[66px] h-[66px] rounded-full flex items-center justify-center backdrop-blur-md"
                         style={{ background: "rgba(0,0,0,.55)", boxShadow: "inset 0 0 0 1px rgba(255,255,255,.12)" }}>
                         <IPlayF size={28} className="hg-ink ml-0.5" />
                       </span>
-                    </div>
+                    </button>
                   )}
                   {waiting && !err && !paused && (
                     <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none"><div className="w-9 h-9 spinner" /></div>
@@ -959,8 +1021,28 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                 </div>
               ) : (
                 <div className="absolute inset-0">
-                  <Img src={cards[vid]?.cover || posts[vid]?.cover || details[vid]?.cover || (isActive ? detail?.cover : "") || ""} eager={Math.abs(i - index) <= 1} />
-                  <div className="absolute inset-0" style={{ background: "rgba(0,0,0,.25)" }} />
+                  {(() => {
+                    /* 封面兜底顺序：卡片自带 cover（Home 传入，最可靠）→ 详情 → 当前项详情。
+                       注意：只要还在等播放地址，就一定要有明确的「加载中」提示——
+                       否则异步久一点（线路抖动/超时重试）就只是静静停在封面上，
+                       用户看到的就是「转一会只剩一张图」。 */
+                    const coverUrl = cards[vid]?.cover || posts[vid]?.cover || details[vid]?.cover || (isActive ? detail?.cover : "") || "";
+                    const pending = isActive && !playUrl && !err;
+                    return (
+                      <>
+                        {coverUrl ? <Img src={coverUrl} eager={Math.abs(i - index) <= 1} /> : pending ? (
+                          <div className="w-full h-full flex items-center justify-center"><div className="w-9 h-9 spinner" /></div>
+                        ) : null}
+                        <div className="absolute inset-0" style={{ background: "rgba(0,0,0,.25)" }} />
+                        {pending && (
+                          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 pointer-events-none">
+                            <div className="w-8 h-8 spinner" />
+                            <span className="text-[11.5px] hg-ink-3 hg-ov-shadow">正在加载播放地址…</span>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -1055,26 +1137,33 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                 )
               ) : null}
 
-              {/* 右侧操作栏（移动端）：收藏 / 评论 / 全屏 / 分享
-                  颜色写死不跟主题走：浅色主题下这些字必须仍是白色 */}
+              {/* 右侧操作栏（移动端）：喜欢 / 收藏 / 评论 / 分享 / 全屏
+                  颜色写死不跟主题走：浅色主题下这些字必须仍是白色。
+                  间距压紧一档，5 个入口在小屏（<640px 高）也不会顶到顶部按钮。 */}
               {!fs && !clean && !isDesktop && (
-                <div className="absolute right-3 z-20 flex flex-col items-center gap-[16px]"
-                  style={{ bottom: `calc(var(--sab, 0px) + ${bottomInset + 92}px)` }}>
+                <div className="absolute right-3 z-20 flex flex-col items-center gap-[14px]"
+                  style={{ bottom: `calc(var(--sab, 0px) + ${bottomInset + 96}px)` }}>
+                  <button onClick={onLike} className="flex flex-col items-center gap-1 pressable" aria-pressed={isLiked(curId)} aria-label="喜欢">
+                    <span key={heartBurst} className={heartBurst ? "a-pop" : ""}>
+                      {isLiked(curId) ? <IHeartF size={28} className="text-neon" /> : <IHeart size={28} className="hg-ink hg-ov-shadow" />}
+                    </span>
+                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow tabular-nums">{fmt(likeCount)}</span>
+                  </button>
                   <button onClick={onFav} className="flex flex-col items-center gap-1 pressable" aria-pressed={isFav(curId)} aria-label="收藏">
-                    {isFav(curId) ? <IStarF size={27} className="hg-gold" /> : <IStar size={27} className="hg-ink hg-ov-shadow" />}
-                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">收藏</span>
+                    {isFav(curId) ? <IStarF size={26} className="hg-gold" /> : <IStar size={26} className="hg-ink hg-ov-shadow" />}
+                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow tabular-nums">{fmt(meta.collect)}</span>
                   </button>
                   <button onClick={() => setPanel("comments")} className="flex flex-col items-center gap-1 pressable" aria-label="评论">
-                    <ICommentF size={26} className="hg-ink hg-ov-shadow" />
-                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">评论</span>
-                  </button>
-                  <button onClick={enterFs} className="flex flex-col items-center gap-1 pressable" aria-label="全屏">
-                    <IExpand size={26} className="hg-ink hg-ov-shadow" />
-                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">全屏</span>
+                    <ICommentF size={25} className="hg-ink hg-ov-shadow" />
+                    <span className="text-[10.5px] hg-ink-2 hg-ov-shadow tabular-nums">{fmt(meta.comment)}</span>
                   </button>
                   <button onClick={shareLink} className="flex flex-col items-center gap-1 pressable" aria-label="分享">
-                    <ILink size={25} className="hg-ink hg-ov-shadow" />
+                    <ILink size={24} className="hg-ink hg-ov-shadow" />
                     <span className="text-[10.5px] hg-ink-2 hg-ov-shadow">分享</span>
+                  </button>
+                  <button onClick={enterFs} className="flex flex-col items-center gap-1 pressable opacity-85" aria-label="全屏">
+                    <IExpand size={21} className="hg-ink hg-ov-shadow" />
+                    <span className="text-[9.5px] hg-ink-3 hg-ov-shadow">全屏</span>
                   </button>
                 </div>
               )}
@@ -1156,16 +1245,41 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
               {/* 移动端：标题 + 详情标签 + 进度线（清屏 clean 模式下隐藏） */}
               {!fs && !clean && !isDesktop && (
                 <div className="absolute inset-x-0 z-20" style={{ bottom: `calc(var(--sab, 0px) + ${bottomInset}px)` }}>
-                  <div className="absolute inset-x-0 bottom-0 h-[190px] pointer-events-none"
-                    style={{ background: "linear-gradient(0deg, rgba(0,0,0,.82) 0%, rgba(0,0,0,.42) 45%, transparent 100%)" }} />
-                  <p className="relative px-4 pb-2 text-[14px] font-semibold leading-snug hg-ink hg-ov-shadow clamp-2">{meta.title}</p>
+                  <div className="absolute inset-x-0 bottom-0 h-[210px] pointer-events-none"
+                    style={{ background: "linear-gradient(0deg, rgba(0,0,0,.86) 0%, rgba(0,0,0,.44) 46%, transparent 100%)" }} />
+                  {/* 作者 / 集数 / 评分：与桌面左下信息一致。
+                      右侧留出 74px 给操作栏，长标题不会被点赞/收藏按钮压住。 */}
+                  <div className="relative flex items-center gap-2 pl-4 pr-[74px] pb-1">
+                    <span className="text-[12px] font-semibold hg-ink-2 hg-ov-shadow truncate">@{meta.author}</span>
+                    {episodes.length > 0 && (
+                      <span className="shrink-0 px-1.5 py-px rounded-md text-[10px] font-bold hg-ink"
+                        style={{ background: "rgba(255,255,255,.18)" }}>
+                        第 {curEp}/{episodes.length} 集
+                      </span>
+                    )}
+                    {!!meta.score && (
+                      <span className="shrink-0 text-[11px] font-bold hg-gold hg-ov-shadow">{meta.score.toFixed(1)} 分</span>
+                    )}
+                  </div>
+                  <p className="relative pl-4 pr-[74px] pb-2 text-[14px] font-semibold leading-snug hg-ink hg-ov-shadow clamp-2">{meta.title}</p>
                   <div className="relative pt-1.5 pb-2">
-                    <button onClick={() => setPanel("detail")}
-                      className="px-4 flex items-center gap-0.5 text-[10.5px] font-medium hg-ink hg-ov-shadow pressable">
-                      详情 · 第 {curEp} 集<IChevR size={11} />
-                    </button>
+                    {/* 播放 / 暂停按钮：手机端原先只有「单击清屏、双击暂停」，没有明面上的开关，
+                        用户看不到播放键。这里放一个常驻按钮，和详情入口同一行。 */}
+                    <div className="flex items-center gap-2 px-4">
+                      {isActive && !!playUrl && (
+                        <button onClick={() => videoRef.current?.toggle()}
+                          aria-label={paused ? "播放" : "暂停"} aria-pressed={!paused}
+                          className="shrink-0 w-8 h-8 rounded-full flex items-center justify-center hg-chip-strong backdrop-blur-md pressable elev-1">
+                          {paused ? <IPlayF size={15} className="hg-ink ml-0.5" /> : <IPauseF size={14} className="hg-ink" />}
+                        </button>
+                      )}
+                      <button onClick={() => setPanel("detail")}
+                        className="flex items-center gap-0.5 text-[10.5px] font-medium hg-ink hg-ov-shadow pressable">
+                        详情 · 第 {curEp} 集<IChevR size={11} />
+                      </button>
+                    </div>
                     {isActive && (
-                      <div className="mx-4 mt-1.5 relative" style={{ height: 22, touchAction: "none" }}
+                      <div className="ml-4 mr-[64px] mt-1.5 relative" style={{ height: 22, touchAction: "none" }}
                         onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={onBarUp} onPointerCancel={onBarUp}>
                         <div className={`absolute inset-x-0 top-1/2 -translate-y-1/2 rounded-full transition-all ${barPct !== null ? "h-[5px]" : "h-[2.5px]"}`}
                           style={{ background: "rgba(255,255,255,.3)" }}>

@@ -111,10 +111,10 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" artifacts/*.ipa --clobber
-            gh release edit "$TAG" --title "1.2.1-ios" --notes "$NOTES" --prerelease=false --latest
+            gh release edit "$TAG" --title "黄果短剧 v${V}-ios" --notes "$NOTES" --prerelease=false --latest
           else
             gh release create "$TAG" artifacts/*.ipa \
-              --title "1.2.1-ios" \
+              --title "黄果短剧 v${V}-ios" \
               --notes "$NOTES" \
               --latest
           fi

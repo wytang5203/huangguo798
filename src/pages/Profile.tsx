@@ -8,7 +8,7 @@ import { IChevR, IClock, ILogout, ISettings, IStar, IUser } from "../icons";
 /* 我的：结构固定（资料卡 + 我的收藏 / 观看历史）。
    收藏与观看记录都存在本地，所以未登录也照常展示；未登录时资料卡本身就是登录入口。 */
 export default function Profile({ wide }: { wide: boolean }) {
-  const { user, setLoginOpen, logout, history, favs, clearHistory, push } = useStore();
+  const { history, favs, clearHistory, push, lineReady } = useStore();
   const [tab, setTab] = useState<"fav" | "history">("fav");
   const [cards, setCards] = useState<Detail[]>([]);
   const [loading, setLoading] = useState(false);
@@ -17,9 +17,11 @@ export default function Profile({ wide }: { wide: boolean }) {
   /** 观看记录里这条的进度（收藏页没有） */
   const progressOf = (id: number) => (tab === "history" ? history.find((h) => h.id === id) : undefined);
 
+  /* 收藏/历史的封面要联网取详情，必须等线路门闸放开：
+     默认主站 huangguoai.com 在大陆需代理，否则启动时这些请求会白等到网络层超时。 */
   useEffect(() => {
     let alive = true;
-    if (!ids.length) { setCards([]); return; }
+    if (!lineReady || !ids.length) { setCards([]); return; }
     setLoading(true);
     Promise.allSettled(ids.slice(0, 12).map((id) => api.video(id)))
       .then((rs) => {
@@ -28,7 +30,7 @@ export default function Profile({ wide }: { wide: boolean }) {
       })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [ids.join(",")]);
+  }, [lineReady, ids.join(",")]);
 
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">
@@ -43,41 +45,18 @@ export default function Profile({ wide }: { wide: boolean }) {
       </div>
 
       <div className="flex-1 scroll-y px-4 pt-2 pb-24">
-        {/* 资料卡：已登录 / 未登录（点开登录抽屉） */}
-        {user ? (
-          <div className="rounded-(--r-lg) bg-s1 p-4 elev-1 flex items-center gap-3.5 a-rise">
-            <Avatar size={56} name={user.nickname} hue={280} ring />
-            <div className="flex-1 min-w-0">
-              <div className="text-[16px] font-bold text-on truncate">{user.nickname}</div>
-              <div className="text-[11px] text-mut mt-0.5">@{user.username} · ID {user.id}</div>
-              <div className="flex gap-3 mt-2 text-[10.5px] text-mut">
-                <span>点赞 <b className="text-on">{fmt(user.counts?.like)}</b></span>
-                <span>收藏 <b className="text-on">{fmt(user.counts?.collect)}</b></span>
-                <span>关注 <b className="text-on">{fmt(user.counts?.following)}</b></span>
-              </div>
+        {/* 资料卡：登录已下线，只展示本机数据（收藏 / 观看记录都存本地） */}
+        <div className="rounded-(--r-lg) bg-s1 p-4 elev-1 flex items-center gap-3.5 a-rise">
+          <Avatar size={56} icon={<IUser size={26} />} hue={220} ring />
+          <div className="flex-1 min-w-0">
+            <div className="text-[16px] font-bold text-on">本机用户</div>
+            <div className="text-[11px] text-mut mt-0.5">收藏与观看记录只保存在这台设备上</div>
+            <div className="flex gap-3 mt-2 text-[10.5px] text-mut">
+              <span>收藏 <b className="text-on">{favs.length}</b></span>
+              <span>观看 <b className="text-on">{history.length}</b></span>
             </div>
-            <button onClick={async () => { await logout(); }}
-              className="w-9 h-9 rounded-full bg-s3 flex items-center justify-center text-mut pressable" aria-label="退出登录">
-              <ILogout size={17} />
-            </button>
           </div>
-        ) : (
-          <button onClick={() => setLoginOpen(true)}
-            className="w-full text-left rounded-(--r-lg) bg-s1 p-4 elev-1 flex items-center gap-3.5 pressable a-rise">
-            <Avatar size={56} icon={<IUser size={26} />} hue={220} ring />
-            <div className="flex-1 min-w-0">
-              <div className="text-[16px] font-bold text-on">未登录</div>
-              <div className="text-[11px] text-mut mt-0.5">登录后可同步点赞、收藏与评论</div>
-              <div className="flex gap-3 mt-2 text-[10.5px] text-mut">
-                <span>收藏 <b className="text-on">{favs.length}</b></span>
-                <span>观看 <b className="text-on">{history.length}</b></span>
-              </div>
-            </div>
-            <span className="flex items-center gap-0.5 h-8 pl-3 pr-2 rounded-full bg-primary text-on-primary text-[11.5px] font-semibold">
-              登录<IChevR size={13} />
-            </span>
-          </button>
-        )}
+        </div>
 
         {/* 我的内容 */}
         <div className="flex bg-s3 rounded-(--r-ctl) p-1 mt-4">
@@ -126,7 +105,7 @@ export default function Profile({ wide }: { wide: boolean }) {
           )}
         </div>
 
-        <div className="text-center text-[10px] text-dim mt-5">HGhub {APP_VERSION} · {platform === "android" ? "Android" : platform === "ios" ? "iOS" : platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows"} 客户端</div>
+        <div className="text-center text-[10px] text-dim mt-5">黄果短剧 {APP_VERSION} · {platform === "android" ? "Android" : platform === "ios" ? "iOS" : platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows"} 客户端</div>
       </div>
     </div>
   );

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  CommentPage, Detail, Paged, PlayInfo, Post, RankItem, User, VideoCard,
+  CategoryItem, CommentPage, Detail, Paged, PlayInfo, Post, RankItem, User, VideoCard,
 } from "./types";
 
 /* ── 运行环境 ───────────────────────────────────────────── */
@@ -43,6 +43,23 @@ export const playlist = (url: string) => `${LOCAL}/hls?u=${encodeURIComponent(ur
 /** 写一行到应用数据目录 debug.log（用户反馈「打不开」时要的就是它） */
 export const logLine = (msg: string) => invoke("debug_log", { msg }).catch(() => {});
 
+/**
+ * 给 invoke 套一层超时。
+ *
+ * Rust 侧的 `edge` 内置 3 次重试 × 20s 超时，遇到黑洞网络（包被丢弃但连接不 RST）
+ * 单个请求最坏能挂 1 分钟以上。界面如果干等，就表现为「一直转圈」或「停在封面不动」。
+ * 这里让 UI 侧先超时，把控制权交回给错误提示/重试，被放弃的调用结果由调用方按需丢弃。
+ */
+export function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), ms);
+    p.then(
+      (v) => { window.clearTimeout(timer); resolve(v); },
+      (e) => { window.clearTimeout(timer); reject(e); },
+    );
+  });
+}
+
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   try {
     return (await invoke(cmd, args)) as T;
@@ -80,6 +97,8 @@ export const api = {
   feed: (page = 1, size = 20) => call<Paged<VideoCard>>("api_feed", { page, size }),
   category: (cate: string, page = 1, size = 20) =>
     call<Paged<VideoCard>>("api_category", { cate, page, size }),
+  /** 视频分类清单：官网导航动态解析，失败回退内置兜底（见 Rust lines::public_categories） */
+  categories: () => call<{ source: string; items: CategoryItem[] }>("api_categories"),
   rank: (kind: "hot" | "recommend" | "potential") =>
     call<{ type: string; items: RankItem[] }>("api_rank", { kind }),
   search: (q: string, page = 1, size = 20) =>
@@ -111,6 +130,18 @@ export const api = {
   lineSet: (url: string) => call<string>("line_set", { url }),
   lineMirrors: () => call<LineMirrors>("line_mirrors"),
   lineProbe: (urls: string[]) => call<LineProbe[]>("line_probe", { urls }),
+  /** 「获取最新网址」自愈：拉国内免代理导航源（hgai10.com 优先）拿当下在线线路，
+   *  并发探测挑出可用线路并自动切换。最新网址经常失效，业务失败时调它重试。 */
+  lineRefresh: () =>
+    call<{
+      picked: string | null;
+      switched: boolean;
+      source: string;
+      candidates: number;
+      ok_count: number;
+      probes: LineProbe[];
+      base: string;
+    }>("line_refresh"),
 
   /* 更新检查：对比 GitHub Release 的 tag */
   checkUpdate: () => call<UpdateInfo>("check_update"),
@@ -140,6 +171,23 @@ export type LineProbe = { url: string; ok: boolean; status?: number; ms: number;
 /** `https://a.b/c` → `a.b`（线路展示用） */
 export const hostOf = (url: string) => {
   try { return new URL(url).host; } catch { return url.replace(/^https?:\/\//, "").replace(/\/.*$/, ""); }
+};
+
+/**
+ * 判断一个错误信息是否疑似「线路失效」而非业务错误（账号/密码/内容错）。
+ * 用于「最新网址经常失效」场景：业务请求失败且是线路问题时，自动获取最新线路重试。
+ *
+ * 两级判定：
+ * - 正向命中任一网络/代理/超时特征 → 一定是线路问题（Connect 超时、"请确认代理已生效"、
+ *   请求失败、服务器请求失败、超时、timeout、410 等）；
+ * - 否则若命中业务关键词（账号/密码/不存在/验证码…）→ 业务错，不是线路问题。
+ */
+export const isLineError = (msg: string) => {
+  const m = msg || "";
+  if (/(请确认代理|代理已生效|operation timed out|timed out|timeout|connect|connection reset|dns error|请求失败|服务器请求失败|网络|超时|HTTP 410|HTTP 5\d\d)/i.test(m)) {
+    return true;
+  }
+  return !/(账号|用户名|密码|不存在|已禁用|已被|验证码|incorrect|invalid credentials|not found)/i.test(m);
 };
 
 /* ── 自检：验证 webview → 本地协议 → 上游 的取流链路 ───────── */

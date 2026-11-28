@@ -41,6 +41,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
   const [probes, setProbes] = useState<ProbeMap>({});
   const [probing, setProbing] = useState("");
   const [switching, setSwitching] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
 
   const readState = () => {
     api.lineState().then(setState).catch((e) => toast((e as Error).message || "读取线路失败", "info"));
@@ -103,8 +104,33 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
     }
   };
 
+  /* 「获取最新网址」：拉国内免代理导航源拿当下在线线路，自动探测并切到能用的那一条。
+   * 最新网址经常失效，这是"每次获取最新网址"的主入口（主动 + 失败兜底共用 api.lineRefresh）。 */
+  const refreshLatest = async () => {
+    if (refreshing || !state) return;
+    setRefreshing(true);
+    try {
+      const res = await api.lineRefresh();
+      if (res.switched && res.picked) {
+        setUser(null);
+        bumpLineVersion();
+        setState((s) => (s ? { ...s, base: res.base } : s));
+        toast(`已切换到最新可用线路 ${hostOf(res.picked)}，需重新登录`, "ok");
+      } else if (res.picked) {
+        setState((s) => (s ? { ...s, base: res.base } : s));
+        toast(`当前线路 ${hostOf(res.picked)} 仍可用`, "ok");
+      } else {
+        toast("没找到可用的最新线路，请稍后再试或手动检测", "info");
+      }
+    } catch (e) {
+      toast((e as Error).message || "获取最新网址失败", "info");
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   const fixed = state?.fixed || [];
-  const busyAll = !!probing || !!switching;
+  const busyAll = !!probing || !!switching || refreshing;
 
   const body = (
     <div className="flex flex-col min-h-0" style={{ maxHeight: isMobile ? "74vh" : "min(72vh, 620px)" }}>
@@ -134,10 +160,16 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
           {!fixed.length && <div className="px-3.5 py-3 text-[11px] text-mut">读取中…</div>}
         </div>
 
+        {/* 主 CTA：获取最新网址（国内免代理，自动切到可用线路） */}
+        <button onClick={refreshLatest} disabled={busyAll}
+          className="w-full h-9 mb-3 rounded-(--r-sm) bg-primary text-on-primary text-[12px] font-bold pressable disabled:opacity-50">
+          {refreshing ? "正在获取最新网址…" : "获取最新网址（自动切到可用线路）"}
+        </button>
+
         <div className="flex items-center gap-2 px-1 mt-4 mb-1.5">
           <span className="text-[10.5px] font-semibold text-dim tracking-wide">镜像线路</span>
-          <span className="text-[10px] text-dim">一般可直连 · 仅游客浏览</span>
-          <button onClick={() => { void readMirrors(); }} disabled={loadingMirrors}
+          <span className="text-[10px] text-dim">一般可直连</span>
+          <button onClick={() => { void readMirrors(); }} disabled={loadingMirrors || refreshing}
             className="ml-auto inline-flex items-center gap-1 text-[10.5px] text-primary pressable disabled:opacity-50">
             <IRefresh size={12} />{loadingMirrors ? "获取中…" : "刷新"}
           </button>
@@ -168,7 +200,8 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         )}
 
         <div className="text-[10px] text-dim leading-relaxed px-1 mt-4">
-          切换后立即生效，请求链路与数据模型不变。不做自动检测 / 自动切换，只有点「检测」时才探测一次。
+          切换后立即生效，请求链路与数据模型不变。「检测」手动探测单条；「获取最新网址」走
+          国内免代理入口自动挑一条当下可用的线路并切换（跨站点需重新登录）。
         </div>
       </div>
     </div>

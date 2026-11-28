@@ -1,0 +1,150 @@
+name: Mobile (APK + IPA)
+
+# 一次运行同时产出 Android APK 与 iOS 未签名 IPA，两个包来自同一个 commit，
+# 保证"改完代码两端同步"。不需要任何签名 secret：
+#   - Android：debug 签名（可直接侧载；与官方 release 签名不同，安装前需卸载官方版）
+#   - iOS：未签名生产包（TrollStore / AltStore / 轻松签 等自签安装）
+#
+# 用法：Actions → Mobile (APK + IPA) → Run workflow
+# 产物：本次运行的 Artifacts 里下载 android-debug / ios-unsigned
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ================= Android：debug 签名 APK（arm64） =================
+  android:
+    name: Android APK (debug, arm64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 准备 Android SDK / NDK
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "NDK_HOME=$SDK/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: android-debug
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: 生成 Android 工程
+        run: pnpm tauri android init --ci
+
+      - name: 编译 debug APK (arm64)
+        run: pnpm tauri android build --apk --debug --target aarch64
+
+      - name: 收集 APK
+        run: |
+          mkdir -p artifacts
+          V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          cp src-tauri/gen/android/app/build/outputs/apk/arm64/debug/*.apk "artifacts/HGhub_${V}_arm64_debug.apk"
+          ls -lh artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-debug
+          path: artifacts/*
+          if-no-files-found: error
+
+  # ================= iOS：未签名 IPA =================
+  ios:
+    name: iOS IPA (unsigned)
+    runs-on: macos-latest
+    env:
+      APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ios-build
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: 初始化 iOS Xcode 工程 + 横竖屏/ATS 配置
+        run: |
+          pnpm tauri ios init --ci
+          for plist in $(find src-tauri/gen/apple -name "Info.plist" 2>/dev/null); do
+            for key in "UISupportedInterfaceOrientations" "UISupportedInterfaceOrientations~iphone" "UISupportedInterfaceOrientations~ipad"; do
+              /usr/libexec/PlistBuddy -c "Delete :${key}" "$plist" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :${key} array" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:0 string UIInterfaceOrientationPortrait" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:1 string UIInterfaceOrientationLandscapeLeft" "$plist"
+              /usr/libexec/PlistBuddy -c "Add :${key}:2 string UIInterfaceOrientationLandscapeRight" "$plist"
+            done
+            /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$plist" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$plist"
+            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$plist"
+          done
+
+      - name: 构建未签名 IPA
+        shell: bash
+        run: |
+          V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          bash scripts/build-ios-unsigned.sh "$V"
+
+      - name: 校验 IPA 已编入「分类与官网同步」新命令
+        shell: bash
+        run: |
+          # api_categories / public_categories 是 Rust 命令，编进 Rust 库
+          # （libhuangguo_client_lib.dylib，或内嵌进 .app 可执行文件）。
+          # 若二进制里找不到这些字符串，说明没编进当前源码，应让构建失败。
+          BIN="$(find build_output/Build/Products/release-iphoneos -name '*.dylib' 2>/dev/null | head -n1)"
+          if [ -z "$BIN" ]; then
+            BIN="$(find build_output/Build/Products/release-iphoneos -path '*.app/*' -type f -perm +111 2>/dev/null | grep -vE '\.(js|json|html|txt|png|jpg|car)$' | head -n1)"
+          fi
+          test -n "$BIN"
+          for s in api_categories public_categories hg-home-nav-list; do
+            if ! strings "$BIN" 2>/dev/null | grep -qF "$s"; then
+              echo "ERROR: 二进制缺少 $s，未编入最新代码" >&2
+              exit 1
+            fi
+          done
+          echo "OK: 新命令已编入 $BIN"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned
+          path: artifacts/*
+          if-no-files-found: error

@@ -52,12 +52,17 @@ type Persist = {
   muteOnStartup: boolean;
   volume: number;
   searchHist: string[];
+  /** 持久化结构版本（见 PERSIST_V） */
+  v?: number;
 };
 
 const LS = "hghub_app_v1";
+/** v2：默认「有声播放」。老版本默认静音，而且启动时还会被 muteOnStartup 强制静音，
+ *  所以升级到 v2 时把静音偏好重置一次；之后完全尊重用户自己的开关。 */
+const PERSIST_V = 2;
 const DEFAULTS: Persist = {
   likes: [], favs: [], history: [], follows: [],
-  muted: true, muteOnStartup: true, volume: 0.7, searchHist: [],
+  muted: false, muteOnStartup: false, volume: 0.7, searchHist: [], v: PERSIST_V,
 };
 
 /** 旧版本 history 是 number[]，读出来时升级成带进度的结构 */
@@ -82,9 +87,15 @@ function loadPersist(): Persist {
     const raw = localStorage.getItem(LS);
     if (!raw) return DEFAULTS;
     const p = { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Persist>) };
-    // 只在启动时应用；本次使用中取消静音不会关闭此偏好。
-    const muteOnStartup = p.muteOnStartup !== false;
-    return { ...p, muteOnStartup, muted: muteOnStartup || p.muted === true, history: normalizeHistory(p.history) };
+    // 从 v1（默认静音）升级上来时，强制「有声」一次；之后再尊重用户的选择。
+    const migrated = p.v !== PERSIST_V;
+    return {
+      ...p,
+      v: PERSIST_V,
+      muteOnStartup: false,
+      muted: migrated ? false : p.muted === true,
+      history: normalizeHistory(p.history),
+    };
   } catch {
     return DEFAULTS;
   }
@@ -129,6 +140,10 @@ type Store = {
   searchHist: string[]; addSearch: (q: string) => void; clearSearchHist: () => void;
   strictSecurity: boolean; strictSecurityReady: boolean; securityPending: boolean; cliRelaxed: boolean; setStrictSecurity: (on: boolean) => Promise<void>;
   lineVersion: number; bumpLineVersion: () => void;
+  /** 线路门闸是否已放开（全平台）：启动要先确认当前线路可用 / 「获取最新网址」
+   *  拿到国内可直连线路，首页等业务请求应等它为 true 再发，
+   *  否则会对着需代理的默认主站白等到超时。 */
+  lineReady: boolean;
   toasts: Toast[]; toast: (msg: string, icon?: Toast["icon"]) => void;
 };
 
@@ -136,13 +151,21 @@ const Ctx = createContext<Store>(null as unknown as Store);
 export const useStore = () => useContext(Ctx);
 let seq = 0;
 
+/** 启动时最多等多久「获取最新网址」，超时就先放行首页（避免永久转圈）。
+ *  统一值：桌面端也走这条链路（无代理时同样打不开默认主站），保持一致。 */
+const LINE_GATE_MS = 15000;
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [p, setP] = useState<Persist>(loadPersist);
   const [theme, setThemeState] = useState<Theme>(readTheme);
   const [tab, setTabRaw] = useState<Tab>("home");
   const [stack, setStack] = useState<Page[]>([]);
   const [user, setUser] = useState<User | null>(null);
-  const [loginOpen, setLoginOpen] = useState(false);
+  /* 登录入口已整体下线：本地播放/收藏/历史都不需要账号。
+     字段保留只为兼容既有调用点 —— 永远 false，setLoginOpen 是空操作，
+     任何地方点「登录」都不会再弹面板。 */
+  const [loginOpen] = useState(false);
+  const setLoginOpen = useCallback((_open: boolean) => { /* 登录已移除 */ }, []);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [theater, setTheaterState] = useState(false);
   const [fs, setFsState] = useState(false);
@@ -152,6 +175,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [strictSecurityReady, setStrictSecurityReady] = useState(false);
   const [securityPending, setSecurityPending] = useState(false);
   const [lineVersion, setLineVersion] = useState(0);
+  /** 全平台统一：先「获取最新网址」拿到可直连线路，再放行首页等业务请求。
+   *  默认主站 `huangguoai.com` 大陆访问必须走代理，桌面端一样（无代理同样白等超时）。 */
+  const [lineReady, setLineReady] = useState(false);
   const toastSeq = useRef(0);
 
   useEffect(() => {
@@ -190,6 +216,41 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [strictSecurityReady]);
 
   const bumpLineVersion = useCallback(() => setLineVersion((v) => v + 1), []);
+
+  /* 启动门闸（全平台一致）：默认主站 `huangguoai.com` 在大陆必须走代理。
+     首屏若直接对它发请求，会一直等到网络层超时（20s × 重试），表现为「转圈十几秒甚至更久」。
+     流程：
+     1) 先探当前线路（lineState → lineProbe）：通 → 直接放行。
+        这一步对桌面端很关键：有代理时主站本来就能通，不该为了"取最新网址"
+        把线路切走再清 session（会无谓地把已登录用户踢下线）。
+     2) 当前线路不通 → 「获取最新网址」（hgai10.com → 国内可直连线路）并自动切换。
+     兜底：无论探测成败，最多等 LINE_GATE_MS 就放行，绝不把首屏永久卡住。 */
+  useEffect(() => {
+    let alive = true;
+    const release = () => { if (alive) setLineReady(true); };
+    const timer = window.setTimeout(release, LINE_GATE_MS);
+    void (async () => {
+      let currentOk = false;
+      try {
+        const st = await api.lineState();
+        if (st && st.base) {
+          const probes = await api.lineProbe([st.base]);
+          currentOk = !!(probes && probes[0] && probes[0].ok);
+        }
+      } catch { /* 探测失败按"线路不通"处理，继续走获取最新网址 */ }
+      try {
+        if (!currentOk) {
+          const res = await api.lineRefresh();
+          if (alive && res.switched) {
+            setUser(null);       // 跨站点需重新登录
+            bumpLineVersion();   // 触发首页/列表按新线路重载
+          }
+        }
+      } catch { /* 切不到就保持原线路，交给首页失败自愈兜底 */ }
+      finally { window.clearTimeout(timer); release(); }
+    })();
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [bumpLineVersion]);
 
   const toast = useCallback((msg: string, icon?: Toast["icon"]) => {
     const id = ++toastSeq.current;
@@ -304,12 +365,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     muteOnStartup: p.muteOnStartup, setMuteOnStartup,
     searchHist: p.searchHist, addSearch, clearSearchHist,
     strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
-    lineVersion, bumpLineVersion,
+    lineVersion, bumpLineVersion, lineReady,
     toasts, toast,
   }), [theme, tab, setTab, stack, push, pop, user, loginOpen, logout,
     p, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, addHistory, clearHistory,
     setMuted, setMuteOnStartup, setVolume, addSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
-    lineVersion, bumpLineVersion, toasts, toast, theater, setTheater, fs, setFs, clean, setClean]);
+    lineVersion, bumpLineVersion, lineReady, toasts, toast, theater, setTheater, fs, setFs, clean, setClean]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

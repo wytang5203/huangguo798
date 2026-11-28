@@ -61,7 +61,11 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const lastSizeRef = useRef({ w: 0, h: 0 });
   const [ready, setReady] = useState(false);
   const { trace, requestSeek } = usePlayerDiagnostics(videoRef, hlsRef, { ...diagnosticContext, active, resource: mediaResource(src) });
-  const activity = usePlaybackActivity(videoRef, hlsRef, { active, autoPlay, src, trace });
+  const activity = usePlaybackActivity(videoRef, hlsRef, {
+    active, autoPlay, src, trace,
+    // 自动播放被拒（有声播放常见）→ 当成「暂停」，外层会亮出可点的播放按钮
+    onBlocked: () => onPause?.(),
+  });
 
   const reportSizeAndDuration = (v: HTMLVideoElement) => {
     if (v.duration && Number.isFinite(v.duration) && v.duration > 0) {

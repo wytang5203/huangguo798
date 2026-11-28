@@ -1628,6 +1628,8 @@ version = "1.2.3"
 dependencies = [
  "aes",
  "base64 0.22.1",
+ "jni 0.21.1",
+ "ndk-context",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

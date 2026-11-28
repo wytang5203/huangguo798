@@ -92,6 +92,42 @@ pub async fn line_probe(urls: Vec<String>) -> Result<Value, String> {
     Ok(crate::lines::probe(urls).await)
 }
 
+/// 「获取最新网址」自愈：拉导航源（国内免代理 hgai10.com 优先）拿当下在线线路，
+/// 并发探测挑出第一条可用线路并自动切换（`set_base` + 清 session）。
+///
+/// 背景：最新网址经常失效，用户每次都要手动"获取最新网址"。这条命令把
+/// "拉最新 → 探测 → 切到能用的" 做成一键：业务/登录失败时前端自动调它重试。
+/// 返回 `{ picked, switched, source, candidates, ok_count, probes, base }`：
+/// - `picked`：挑出的可用线路（null = 没找到，保持原线路）；
+/// - `switched`：是否真的切换了（picked 与当前 base 不同才为 true）；
+/// - `base`：切换后的当前 base（供前端更新 lineVersion）。
+#[tauri::command]
+pub async fn line_refresh(state: State<'_, Api>) -> Result<Value, String> {
+    crate::net::refresh_client();
+    let r = crate::lines::refresh().await;
+    let previous = base();
+    let picked = r.get("picked").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let mut switched = false;
+    let mut next_base = previous.clone();
+    if let Some(p) = picked.as_ref() {
+        if p != &previous {
+            let _ = crate::net::set_base(p); // 切换 + 落盘；线路已是纯 HTTPS origin（refresh 里构造）
+            state.session.clear();
+            switched = true;
+            next_base = crate::net::base();
+        }
+    }
+    Ok(json!({
+        "picked": picked,
+        "switched": switched,
+        "source": r.get("source").cloned().unwrap_or(Value::Null),
+        "candidates": r.get("candidates").cloned().unwrap_or(Value::from(0)),
+        "ok_count": r.get("ok_count").cloned().unwrap_or(Value::from(0)),
+        "probes": r.get("probes").cloned().unwrap_or(Value::Array(Vec::new())),
+        "base": next_base,
+    }))
+}
+
 /* ───────────────────────── 更新检查 ───────────────────────── */
 
 // 检查更新必须对准本 fork 的 Release：上游已转向插件版并重置为 0.0.x，
@@ -179,19 +215,120 @@ pub async fn open_url(app: tauri::AppHandle, url: String) -> Result<(), String> 
         .map_err(|e| e.to_string())
 }
 
-/// 切换移动端屏幕方向（iOS 原生旋转屏幕方向：横屏 Landscape / 竖屏 Portrait）。
+/// 切换移动端屏幕方向。
+/// - landscape=true：横屏（SENSOR_LANDSCAPE）
+/// - landscape=false：竖屏（PORTRAIT）。**不能**用 UNSPECIFIED：它遵守系统「自动旋转」开关，
+///   关掉自动旋转的手机退出全屏后会一直横着（用户反馈的「返回没转屏」就是这个）。
+/// - unlock=true：恢复系统默认方向（UNSPECIFIED），让手机重新可自由旋转。
 #[tauri::command]
-pub async fn set_orientation(app: tauri::AppHandle, landscape: bool) -> Result<(), String> {
+pub async fn set_orientation(
+    app: tauri::AppHandle,
+    landscape: bool,
+    unlock: Option<bool>,
+) -> Result<(), String> {
+    let unlock = unlock.unwrap_or(false);
     #[cfg(target_os = "ios")]
     {
         let _ = app.run_on_main_thread(move || {
             request_ios_orientation(landscape);
         });
+        let _ = unlock;
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
     {
-        let _ = (&app, landscape);
+        // 0=竖屏 1=横屏 其它(-1)=恢复系统默认
+        let mode: i32 = if unlock { -1 } else if landscape { 1 } else { 0 };
+        // 安卓 WebView 不支持 screen.orientation.lock()，只能由原生侧改 Activity 方向。
+        if app
+            .run_on_main_thread(move || request_android_orientation(mode))
+            .is_err()
+        {
+            request_android_orientation(mode);
+        }
     }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = (&app, landscape, unlock);
+    }
+    Ok(())
+}
+
+/// 安卓：Activity.setRequestedOrientation(...)
+/// - 横屏：SCREEN_ORIENTATION_SENSOR_LANDSCAPE(6)，左右横屏都能用
+/// - 退出：SCREEN_ORIENTATION_UNSPECIFIED(-1)，回到系统默认（不把屏幕方向锁死，
+///   否则用户之后手动横置手机就不会自动全屏了）
+#[cfg(target_os = "android")]
+fn request_android_orientation(mode: i32) {
+    use jni::JNIEnv;
+
+    // ndk_context 未初始化时会 panic，统一兜住，别把整个命令搞崩。
+    let outcome = std::panic::catch_unwind(|| -> Result<(), String> {
+        let ctx = ndk_context::android_context();
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm() as *mut jni::sys::JavaVM) }
+            .map_err(|e| format!("JavaVM::from_raw: {e}"))?;
+        let mut guard = vm
+            .attach_current_thread()
+            .map_err(|e| format!("attach_current_thread: {e}"))?;
+        let env: &mut JNIEnv = &mut guard;
+
+        let result =
+            call_main_activity_orientation(env, ctx.context() as *mut jni::sys::_jobject, mode);
+
+        if result.is_err() && env.exception_check().unwrap_or(false) {
+            // 关键：把挂起的 Java 异常描述到 logcat 并清掉，
+            // 否则下一次 JNI 调用会直接 abort 整个进程。
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+        }
+        result
+    });
+
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("[orientation] android 切换方向失败: {e}"),
+        Err(_) => eprintln!("[orientation] android JNI 调用 panic（ndk_context 可能未初始化）"),
+    }
+}
+
+/// 取 Application 的 ClassLoader 加载 MainActivity，调它的静态方法 `setAppOrientation(I)V`。
+/// 注意：tao 存进 ndk_context 的是 Application（不是 Activity），直接对它调
+/// `setRequestedOrientation` 会抛 NoSuchMethodError，未清理的 Java 异常会让进程
+/// 在下一次 JNI 调用时 abort —— 就是「点横屏全屏闪退」的根因。
+#[cfg(target_os = "android")]
+fn call_main_activity_orientation(
+    env: &mut jni::JNIEnv<'_>,
+    app_ptr: *mut jni::sys::_jobject,
+    mode: i32,
+) -> Result<(), String> {
+    use jni::objects::{JClass, JObject, JValue};
+
+    let app = unsafe { JObject::from_raw(app_ptr) };
+    let loader = env
+        .call_method(&app, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+        .map_err(|e| format!("getClassLoader: {e}"))?
+        .l()
+        .map_err(|e| format!("loader: {e}"))?;
+    let class_name = env
+        .new_string("com.hghub.huangguo.MainActivity")
+        .map_err(|e| format!("new_string: {e}"))?;
+    let class_obj = env
+        .call_method(
+            &loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[JValue::Object(&class_name)],
+        )
+        .map_err(|e| format!("loadClass: {e}"))?
+        .l()
+        .map_err(|e| format!("class: {e}"))?;
+    let class = unsafe { JClass::from_raw(class_obj.into_raw()) };
+    env.call_static_method(
+        class,
+        "setAppOrientation",
+        "(I)V",
+        &[JValue::Int(mode)],
+    )
+    .map_err(|e| format!("setAppOrientation: {e}"))?;
     Ok(())
 }
 
@@ -429,6 +566,16 @@ pub async fn api_category(
             "/api/videos/category/{cate}?page={page}&size={size}"
         ))
         .await
+}
+
+/// 频道（分类）列表：从官网页脚动态解析，失败回退内置兜底。
+/// 让「官网删/加了栏目」时客户端自动跟随，不必等发版。
+#[tauri::command]
+pub async fn api_categories() -> Result<Value, String> {
+    match crate::lines::public_categories().await {
+        Ok(v) => Ok(v),
+        Err(_) => Ok(crate::lines::fallback_categories()),
+    }
 }
 
 #[tauri::command]

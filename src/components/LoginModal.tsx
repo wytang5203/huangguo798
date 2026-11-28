@@ -1,12 +1,12 @@
 import { useState } from "react";
-import { api, isMobile } from "../api";
+import { api, isMobile, isLineError } from "../api";
 import type { User } from "../types";
 import { useStore } from "../store";
 import { Modal, Sheet } from "./ui";
 import { IClose, ILogin } from "../icons";
 
 export default function LoginModal() {
-  const { loginOpen, setLoginOpen, setUser, toast } = useStore();
+  const { loginOpen, setLoginOpen, setUser, toast, bumpLineVersion } = useStore();
   const [mode, setMode] = useState<"login" | "register">("login");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -14,14 +14,39 @@ export default function LoginModal() {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
+  const doAuth = async () =>
+    mode === "login"
+      ? api.login(username.trim(), password)
+      : api.register(username.trim(), password, email.trim());
+
   const submit = async () => {
     if (!username.trim() || !password) { setErr("请输入账号与密码"); return; }
     setBusy(true);
     setErr("");
     try {
-      const res = mode === "login"
-        ? await api.login(username.trim(), password)
-        : await api.register(username.trim(), password, email.trim());
+      let res;
+      try {
+        res = await doAuth();
+      } catch (e) {
+        const msg = (e as Error).message || "";
+        // 最新网址经常失效：判定为线路问题时，自动"获取最新网址"换线路重试一次。
+        if (isLineError(msg)) {
+          toast("当前线路可能已失效，正在获取最新网址并切换…", "info");
+          const r = await api.lineRefresh();
+          if (r.switched) {
+            bumpLineVersion();
+            // 换线路后跨站点需重新登录，session 已被 Rust 清空；重试一次
+            try { res = await doAuth(); }
+            catch (e2) { setErr((e2 as Error).message || "切换最新线路后仍无法登录，请在「线路」里手动切换"); setBusy(false); return; }
+          } else {
+            setErr(msg + "（已尝试获取最新线路仍失败，请在「线路」里手动切换）");
+            setBusy(false);
+            return;
+          }
+        } else {
+          throw e; // 账号/密码等业务错，直接抛出
+        }
+      }
       setUser(res.user as User);
       setPassword("");
       setLoginOpen(false);
@@ -68,7 +93,8 @@ export default function LoginModal() {
         </button>
       </div>
       <p className="text-[10.5px] text-dim mt-3 leading-relaxed">
-        使用黄果短剧官网账号登录。登录、注册仅支持固定线路；镜像线路请以游客浏览。
+        使用黄果短剧官网账号登录。当前线路失效时会自动「获取最新网址」切换重试；
+        也可在「线路」里手动获取最新可用线路。
       </p>
     </div>
   );

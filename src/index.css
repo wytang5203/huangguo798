@@ -1,4 +1,5 @@
 @import "tailwindcss";
+/* build-note: tailwind-v4-layers-flattened（用于构建产物文件名变化，避免 WebView 命中旧 CSS 缓存） */
 
 /* ===================================================================
    与设计稿一致的 Fluent 色板：深色默认，浅色 html.theme-light

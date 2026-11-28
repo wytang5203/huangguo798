@@ -4,9 +4,15 @@ import type Hls from "hls.js";
 /** Keep asynchronous autoplay and error recovery subject to the latest page activity. */
 export function usePlaybackActivity(
   videoRef: RefObject<HTMLVideoElement | null>, hlsRef: RefObject<Hls | null>,
-  { active, autoPlay, src, trace }: { active: boolean; autoPlay: boolean; src: string; trace: (event: string, data?: Record<string, unknown>) => void },
+  { active, autoPlay, src, trace, onBlocked }: {
+    active: boolean; autoPlay: boolean; src: string;
+    trace: (event: string, data?: Record<string, unknown>) => void;
+    /** 自动播放被浏览器策略拒绝（NotAllowedError）时通知外层，好把「点击播放」按钮亮出来 */
+    onBlocked?: () => void;
+  },
 ) {
-  const latest = useRef({ active, trace }); latest.current = { active, trace };
+  const latest = useRef({ active, trace, onBlocked });
+  latest.current = { active, trace, onBlocked };
   const wanted = useRef(autoPlay);
   const mounted = useRef(true);
   const previous = useRef(active);
@@ -26,7 +32,12 @@ export function usePlaybackActivity(
     v.play().then(() => {
       // The page may have changed while play() was pending.
       if (!mounted.current || !latest.current.active) v.pause();
-    }).catch(e => latest.current.trace("play.rejected", { source, error_name: e?.name }));
+    }).catch(e => {
+      latest.current.trace("play.rejected", { source, error_name: e?.name });
+      // 默认有声播放，部分 WebView 会以 NotAllowedError 拒绝自动播放：
+      // 通知外层显示「点击播放」，用户点一下（用户手势）就能带声音播。
+      if (e?.name === "NotAllowedError") latest.current.onBlocked?.();
+    });
   }, []);
   const pause = useCallback((source = "handle") => {
     wanted.current = false;

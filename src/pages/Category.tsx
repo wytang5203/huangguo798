@@ -1,34 +1,72 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, fmt } from "../api";
-import type { Post, VideoCard } from "../types";
+import type { CategoryItem, Post, VideoCard } from "../types";
 import { useStore } from "../store";
 import { Masonry, RowCard } from "../components/cards";
 import { Empty, Img } from "../components/ui";
 import { IBack, IChevR, IGrid, ITrophy } from "../icons";
 
-export const CHANNELS = [
-  { cate: "ai-duanju", name: "AI成人短剧", desc: "高能反转 · 一口气看完" },
-  { cate: "ai-manju", name: "AI成人漫剧", desc: "国创漫剧 · 每周更新" },
-  { cate: "ai-huanlian", name: "AI换脸", desc: "换脸演绎 · 全新剧情" },
-  { cate: "ai-mogai", name: "AI魔改", desc: "魔改名场面 · 脑洞大开" },
-] as const;
+/**
+ * 兜底频道（官网导航抓不到时用）；与官网一致，避免死链。
+ * 正常情况分类由官网导航动态解析（api.categories()），这里只作回退。
+ */
+const FALLBACK_CHANNELS: CategoryItem[] = [
+  { cate: "ai-duanju", name: "AI短剧", desc: "高能反转 · 一口气看完" },
+  { cate: "ai-manju", name: "AI漫剧", desc: "国创漫剧 · 每周更新" },
+  { cate: "original", name: "黄果原创", desc: "原创短剧 · 持续上新" },
+  { cate: "topics", name: "专题", desc: "精选专题 · 每日更新" },
+];
+
+/** 从错误串判断该分类是否已「下线」(410/404/已删除) → 前端直接隐藏 */
+function isGone(msg: string): boolean {
+  return /(410|404|not found|不存在|已下线|已删除|已移除|Gone|Removed)/i.test(msg);
+}
 
 /* ================= 分类总览 ================= */
 export default function Category({ wide, active }: { wide: boolean; active: boolean }) {
-  const { push, lineVersion } = useStore();
+  const { push, lineVersion, lineReady } = useStore();
+  const [channels, setChannels] = useState<CategoryItem[]>(FALLBACK_CHANNELS);
   const [rows, setRows] = useState<Record<string, VideoCard[]>>({});
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState<Record<string, boolean>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
+  /** 已判定「下线」的分类（410/404）→ 不再渲染，避免死入口 */
+  const [gone, setGone] = useState<Record<string, boolean>>({});
   const mounted = useRef(false);
   const started = useRef(false);
   const pending = useRef(new Set<string>());
   const activeRef = useRef(active);
   activeRef.current = active;
+  /* channels 的镜像：换线路时要按「当前频道」重拉预览，但 channels 不能进 effect 依赖 ——
+     每次 loadChannels 都会 setChannels 一个新数组，把它写进依赖会
+     「加载频道 → 数组身份变化 → effect 重跑 → 再加载频道」无限循环（页面一直刷新）。 */
+  const channelsRef = useRef(channels);
+  channelsRef.current = channels;
+  /** 已经处理过的 lineVersion（同一次切换只处理一遍） */
+  const handledLine = useRef(lineVersion);
 
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
+  }, []);
+
+  /** 从官网导航动态拉取频道清单；失败保持内置兜底，不阻断渲染 */
+  const loadChannels = useCallback(async () => {
+    try {
+      const res = await api.categories();
+      const items = res?.items;
+      if (mounted.current && Array.isArray(items) && items.length) {
+        // 官网给了就覆盖；给空/异常才用兜底。
+        // 内容没变就不 setState，避免数组身份变化连带触发下游 effect（刷新循环的源头之一）。
+        setChannels((prev) => {
+          const same = prev.length === items.length
+            && prev.every((p, i) => p.cate === items[i]?.cate && p.name === items[i]?.name && p.desc === items[i]?.desc);
+          return same ? prev : items;
+        });
+      }
+    } catch {
+      /* 用兜底 */
+    }
   }, []);
 
   const loadPreview = useCallback(async (key: string) => {
@@ -45,42 +83,63 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
         if (mounted.current) setRows(m => ({ ...m, [key]: result?.items || [] }));
       }
     } catch (error) {
-      if (mounted.current) setErrors(m => ({ ...m, [key]: (error as Error).message || "加载失败" }));
+      const msg = (error as Error).message || "加载失败";
+      if (mounted.current) {
+        setErrors(m => ({ ...m, [key]: msg }));
+        // 分类已下线（410/404）→ 隐藏这个入口，不再留死卡片
+        if (isGone(msg)) setGone(m => ({ ...m, [key]: true }));
+      }
     } finally {
       pending.current.delete(key);
       if (mounted.current) setLoading(m => ({ ...m, [key]: false }));
     }
   }, []);
 
+  // 首次进入：拉频道清单（与官方同步）。
+  // 必须等线路门闸放开：默认主站 huangguoai.com 在大陆需代理，
+  // 否则启动时这条请求会白等到网络层超时（与首页 feed 抢同一条不通的线路）。
+  useEffect(() => {
+    if (!lineReady) return;
+    void loadChannels();
+  }, [lineReady, loadChannels]);
+
   useEffect(() => {
     // 首次打开分类才加载，避免启动时后台频道请求/封面与首页视频竞争网络。
     if (!active || started.current) return;
     started.current = true;
-    CHANNELS.forEach(c => { void loadPreview(c.cate); });
+    channels.forEach(c => { void loadPreview(c.cate); });
     void loadPreview("posts");
-  }, [active, loadPreview]);
+  }, [active, loadPreview, channels]);
 
   useEffect(() => {
-    if (lineVersion === 0) return;
+    // 同一次换线路只处理一遍：lineVersion 不变时直接跳过。
+    // （之前依赖里带了 channels，而 loadChannels 每次都给新数组，
+    //   于是「加载频道 → effect 重跑 → 再加载频道」无限循环，表现为分类页一直在刷新。）
+    if (lineVersion === 0 || handledLine.current === lineVersion) return;
+    handledLine.current = lineVersion;
     pending.current.clear();
     started.current = false;
     setRows({});
     setPosts([]);
     setErrors({});
+    setGone({});
     setLoading({});
+    void loadChannels();
     if (activeRef.current) {
       started.current = true;
-      CHANNELS.forEach(c => { void loadPreview(c.cate); });
+      channelsRef.current.forEach(c => { void loadPreview(c.cate); });
       void loadPreview("posts");
     }
-  }, [lineVersion, loadPreview]);
+  }, [lineVersion, loadPreview, loadChannels]);
+
+  const visibleChannels = channels.filter(c => !gone[c.cate]);
 
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">
       <div className="shrink-0 px-4 pb-1" style={{ paddingTop: "calc(var(--sat, 0px) + 14px)" }}>
         <div className="flex items-end gap-2.5">
           <span className="text-[24px] font-bold text-on leading-none">分类</span>
-          <span className="text-[11px] text-mut pb-0.5">{CHANNELS.length + 1} 个频道 · 每周持续上新</span>
+          <span className="text-[11px] text-mut pb-0.5">{visibleChannels.length + 1} 个频道 · 每周持续上新</span>
         </div>
       </div>
 
@@ -96,7 +155,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
           <IChevR size={16} className="text-mut" />
         </button>
 
-        {CHANNELS.map((c, ci) => {
+        {visibleChannels.map((c, ci) => {
           const list = rows[c.cate] || [];
           return (
             <section key={c.cate} aria-label={c.name} className="mb-5 a-rise" style={{ animationDelay: `${Math.min(ci * 50, 300)}ms` }}>

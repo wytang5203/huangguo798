@@ -61,6 +61,9 @@ export type PlayInfo = {
   streams?: { main?: string; hevc?: string; preview?: string };
 };
 
+/** 官网导航解析出的视频分类（cate 为 /api/videos/category/{cate} 用的 slug） */
+export type CategoryItem = { cate: string; name: string; desc?: string };
+
 export type RankItem = {
   rank: number;
   video_id: number;

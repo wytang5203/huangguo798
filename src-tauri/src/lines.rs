@@ -16,7 +16,11 @@ use std::time::{Duration, Instant};
 pub const FIXED: [(&str, &str); 1] = [("固定线路（官方主站）", "https://huangguoai.com")];
 
 const PUBLISH_PAGE: &str = "https://huang-guo.pages.dev/";
-const FALLBACK_NAV_PAGE: &str = "https://huangguoai.ai/";
+/// 「最新地址入口」导航页（用 `data-route-share-host` / `data-route-prefix-tail` 结构）。
+/// 按顺序尝试，取第一个能解析出镜像源：
+/// - `hgai10.com`：官方"官方最新地址入口"页，**国内免代理直连可用**（首选）。
+/// - `huangguoai.ai`：同类导航页，国内通常需要代理，作兜底。
+const NAV_PAGES: [&str; 2] = ["https://hgai10.com/", "https://huangguoai.ai/"];
 const SEED_MIRROR_DOMAINS: [&str; 2] = ["qxeylvrkf.cc", "hvgbwwrxd.cc"];
 const DEFAULT_SUBDOMAINS: [&str; 19] = [
     "thu", "pku", "fdu", "sjtu", "zju", "nju", "xmu", "sysu", "whu", "jlu", "scu", "ruc", "bnu",
@@ -98,18 +102,57 @@ fn extract_nav_tails(html: &str) -> Vec<String> {
     tails
 }
 
+/// 提取「当前实际可用线路」的完整 host（`data-route-share-host`）。
+/// 导航页（如 hgai10.com）会用带随机前缀的完整 host 列出**当下真正在线**的线路
+/// （例：`11782.qxeylvrkf.cc`），比按根域拼大学子域更准。没有该属性时返回空，
+/// 由调用方退回 [`extract_nav_tails`] 的根域 + 子域拼接。
+fn extract_nav_hosts(html: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut rest = html;
+    let needle = "data-route-share-host=\"";
+    while let Some(i) = rest.find(needle) {
+        let after = &rest[i + needle.len()..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let candidate = after[..end].trim();
+        if !candidate.is_empty() && !hosts.iter().any(|x| x == candidate) {
+            hosts.push(candidate.to_string());
+        }
+        rest = &after[end..];
+    }
+    hosts
+}
+
 async fn mirrors_from_nav_page() -> Result<Value, String> {
-    let html = get_text(FALLBACK_NAV_PAGE).await?;
-    let tails = extract_nav_tails(&html);
-    if tails.is_empty() {
-        return Err("备用导航页未包含镜像根域名".to_string());
+    // 依次尝试各导航源（国内免代理的 hgai10.com 优先），取第一个能解析出镜像源的。
+    let mut last_err = String::from("没有可用的导航源");
+    for &page in NAV_PAGES.iter() {
+        let Ok(html) = get_text(page).await else {
+            continue;
+        };
+        // 优先用页面列出的「当下实际可用线路」完整 host（data-route-share-host，
+        // 带随机前缀，比根域拼子域更准）；没有再用根域 + 大学子域兜底。
+        let hosts = extract_nav_hosts(&html);
+        let items = if !hosts.is_empty() {
+            // 完整 host 直接当线路（subs 传空，build_mirror_items 只输出 host 本身）
+            build_mirror_items(hosts, Vec::new())
+        } else {
+            let tails = extract_nav_tails(&html);
+            if tails.is_empty() {
+                last_err = format!("{page} 未包含镜像根域名");
+                continue;
+            }
+            let subs = DEFAULT_SUBDOMAINS.iter().map(|s| s.to_string()).collect();
+            build_mirror_items(tails, subs)
+        };
+        if items.is_empty() {
+            last_err = format!("{page} 没有可用的镜像地址");
+            continue;
+        }
+        return Ok(json!({ "source": page, "items": items }));
     }
-    let subs = DEFAULT_SUBDOMAINS.iter().map(|s| s.to_string()).collect();
-    let items = build_mirror_items(tails, subs);
-    if items.is_empty() {
-        return Err("备用导航页没有可用的镜像地址".to_string());
-    }
-    Ok(json!({ "source": FALLBACK_NAV_PAGE, "items": items }))
+    Err(last_err)
 }
 
 fn push_unique_domain(out: &mut Vec<String>, host_or_url: &str) {
@@ -178,6 +221,247 @@ pub async fn mirrors() -> Result<Value, String> {
         DEFAULT_SUBDOMAINS.iter().map(|s| s.to_string()).collect(),
     );
     Ok(json!({ "source": "builtin-seed", "items": items }))
+}
+
+/* ───────────────────────── 获取最新网址 + 自动挑可用线路 ───────────────────────── */
+
+/// 探测候选线路的上限（导航页列的在线 host + 根域拼子域，太多没意义）。
+const REFRESH_MAX_CANDIDATES: usize = 24;
+/// 单次探测的整体等待上限（ms）。最新网址经常失效，要快速拿到"还能用的那一条"。
+const REFRESH_PROBE_BUDGET_MS: u64 = 12_000;
+
+/// 获取「最新网址」并挑出一条当下可用的线路（**不负责切换**，切换走 `line_set`）。
+///
+/// 背景：最新网址经常失效，用户每次都要"获取最新网址"。这里做一条自愈链：
+/// 1) 拉导航源（`NAV_PAGES`，国内免代理的 hgai10.com 优先）拿当下在线线路；
+/// 2) 并发探测这些线路（`probe_api` 握手），限时 `REFRESH_PROBE_BUDGET_MS`；
+/// 3) 返回第一条握手成功的线路（`picked`）+ 全部候选与探测结果。
+///
+/// 导航源全失败 / 拉不到时，回退到 [`mirrors`] 的镜像清单再探测。
+/// 返回结构：`{ picked: Option<String>, source: String, candidates: N, ok_count: N,
+///             probes: [{url,ok,status,ms}] }`。`picked` 为 null 表示没有可用线路。
+pub async fn refresh() -> Value {
+    // 1) 候选线路：优先用导航源列出的"当下在线线路"（带随机前缀的完整 host，比根域拼子域准）。
+    let mut candidates: Vec<String> = Vec::new();
+    let mut source = String::new();
+    for &page in NAV_PAGES.iter() {
+        if let Ok(html) = get_text(page).await {
+            let hosts = extract_nav_hosts(&html);
+            if !hosts.is_empty() {
+                for h in hosts {
+                    candidates.push(format!("https://{h}"));
+                }
+                source = page.to_string();
+                break;
+            }
+        }
+    }
+    if candidates.is_empty() {
+        // 导航源拉不到在线线路 → 回退到完整镜像清单再筛
+        if let Ok(v) = mirrors().await {
+            source = v.get("source").and_then(|s| s.as_str()).unwrap_or("mirrors").to_string();
+            if let Some(arr) = v.get("items").and_then(|a| a.as_array()) {
+                for it in arr {
+                    if let Some(u) = it.get("url").and_then(|u| u.as_str()) {
+                        candidates.push(u.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return json!({ "picked": null, "source": source, "candidates": 0, "ok_count": 0, "probes": [] });
+    }
+    candidates.truncate(REFRESH_MAX_CANDIDATES);
+
+    // 2) 并发探测，带整体时间预算。
+    //    判据放宽为「握手成功 OR 明文 GET /api/home 成功」任一即算可用：
+    //    加密握手（probe_api）对某些线路可能因握手协议细节误判失败，
+    //    但明文 public 接口（/api/home）通就说明这条线路真实可用，能加载首页。
+    //
+    //    ⚠️ 两个必须遵守的细节（踩过坑）：
+    //    - 明文 /api/home 只在**握手失败时**才补探，握手成功就立刻报可用。
+    //      否则每条线路都要多等一次最多 10s 的抓取，快线路也会被拖到预算之外。
+    //    - 用 JoinSet 取「谁先完成」，不能按候选顺序逐个 await：候选列表里第一条
+    //      若是黑洞线路（包被丢弃不 RST），会先把 12s 预算耗光，后面明明可用的
+    //      线路连探测结果都拿不到 → 表现为「获取最新网址」永远失败。
+    let mut set = tokio::task::JoinSet::new();
+    for url in &candidates {
+        let u = url.clone();
+        set.spawn(async move {
+            let started = std::time::Instant::now();
+            // 通道一：加密握手（成功即判定可用，不再多探）
+            match probe_api(&u).await {
+                Ok(_) => json!({
+                    "url": u,
+                    "ok": true,
+                    "status": 200,
+                    "ms": started.elapsed().as_millis() as u64,
+                }),
+                Err((status, e)) => {
+                    // 通道二：握手失败时的兜底判据（明文 public 接口）
+                    let home = get_text(&format!("{u}/api/home")).await.is_ok();
+                    json!({
+                        "url": u,
+                        "ok": home,
+                        "status": status,
+                        "ms": started.elapsed().as_millis() as u64,
+                        "home_ok": home,
+                        "error": e,
+                    })
+                }
+            }
+        });
+    }
+    let mut probes: Vec<Value> = Vec::new();
+    let mut picked: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(REFRESH_PROBE_BUDGET_MS);
+    while picked.is_none() {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok(item))) => {
+                if item.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+                    picked = item.get("url").and_then(|u| u.as_str()).map(|s| s.to_string());
+                }
+                probes.push(item);
+            }
+            Ok(Some(Err(_))) => continue, // 任务 panic：跳过
+            Ok(None) => break,            // 全部探测完成
+            Err(_) => break,              // 时间预算用完
+        }
+    }
+    // 找到可用线路就停：JoinSet 析构会中止还没跑完的探测，不再占着连接。
+    drop(set);
+    let ok_count = probes.iter().filter(|p| p.get("ok").and_then(|b| b.as_bool()) == Some(true)).count();
+    json!({
+        "picked": picked,
+        "source": source,
+        "candidates": candidates.len(),
+        "ok_count": ok_count,
+        "probes": probes,
+    })
+}
+
+/* ───────────────────────── 频道（分类）列表 ───────────────────────── */
+
+/// 内置兜底频道：官网抓不到 / 解析失败时用它，保证分类页不空。
+/// 与官网当前导航（2026-11-28）一致：`original` / `ai-duanju` / `ai-manju` / `topics`。
+pub const FALLBACK_CATEGORIES: [(&str, &str, &str); 4] = [
+    ("ai-duanju", "AI短剧", "高能反转 · 一口气看完"),
+    ("ai-manju", "AI漫剧", "国创漫剧 · 每周更新"),
+    ("original", "黄果原创", "原创短剧 · 持续上新"),
+    ("topics", "专题", "精选专题 · 每日更新"),
+];
+
+/// 从当前线路官网首页的「频道导航」解析出视频分类清单。
+///
+/// 官网把频道写死在导航栏（`id="hg-home-nav-list"` 里的一组
+/// `<a data-nav-key="video_..." data-nav-route="slug" href="/slug/">名称</a>`），
+/// 客户端没有「分类清单」接口，只能靠抓官网 —— 这就是「改代码要跟官方同步」
+/// 的根治路径：官网增删频道，这里自动跟着变，不用发版。
+///
+/// 判据：`data-nav-key` 以 `video_` 开头的才是视频分类（天然排除 榜单 / 博客 /
+/// 最新网址 / APP 等其它导航项）。`cate` 优先取 `data-nav-route`（无则用 href
+/// 去掉首尾斜杠），`name` 取 `<a>` 文本。
+pub async fn public_categories() -> Result<Value, String> {
+    let html = get_text(&crate::net::base()).await?;
+    let items = parse_nav_channels(&html);
+    if items.is_empty() {
+        return Err("官网导航里没有可识别的视频分类".to_string());
+    }
+    Ok(json!({ "source": "site-nav", "items": items }))
+}
+
+/// 内置兜底（当官网抓不到 / 解析不出时）。
+pub fn fallback_categories() -> Value {
+    json!({
+        "source": "builtin",
+        "items": FALLBACK_CATEGORIES
+            .iter()
+            .map(|(cate, name, desc)| json!({ "cate": cate, "name": name, "desc": desc }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// 从导航区（`hg-home-nav-list` 之后 8000 字符内）提取所有 `<a>` 标签，
+/// 只保留 `data-nav-key` 以 `video_` 开头的项。
+fn parse_nav_channels(html: &str) -> Vec<Value> {
+    let start = match html.find("hg-home-nav-list") {
+        Some(s) => s,
+        None => return Vec::new(),
+    };
+    let region_end = (start + 8000).min(html.len());
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cursor = start;
+    while cursor < region_end {
+        // 在剩余区间内找下一个 `<a `
+        let rel = &html[cursor..region_end];
+        let Some(a_rel) = rel.find("<a ") else { break };
+        let a_abs = cursor + a_rel;
+        // `<a ...>` 标签的结束 `>`
+        let Some(gt_rel) = html[a_abs..region_end].find('>') else { break };
+        let tag_abs_end = a_abs + gt_rel + 1;
+        let tag = &html[a_abs..tag_abs_end];
+        // `</a>` 位置（取 label）
+        let close_rel = html[tag_abs_end..region_end].find("</a>");
+        let label_abs_end = close_rel.map(|i| tag_abs_end + i).unwrap_or(region_end);
+        let label = strip_tags(&html[tag_abs_end..label_abs_end]).trim().to_string();
+
+        let key = attr(tag, "data-nav-key");
+        let route = attr(tag, "data-nav-route");
+        let href = attr(tag, "href");
+
+        if key.starts_with("video_") && !label.is_empty() {
+            let cate = if !route.is_empty() {
+                route
+            } else {
+                href.trim_matches('/')
+                    .split('/')
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            if !cate.is_empty() && seen.insert(cate.clone()) {
+                out.push(json!({ "cate": cate, "name": label, "desc": "" }));
+            }
+        }
+        // 推进到 `</a>` 之后；没有 </a> 就推进到标签末尾继续找下一个 <a
+        cursor = match close_rel {
+            Some(i) => tag_abs_end + i + 4,
+            None => tag_abs_end,
+        };
+    }
+    out
+}
+
+/// 提取 `<a ...>` 标签里 `name="value"` 的 value（没有则空串）。
+fn attr(tag: &str, name: &str) -> String {
+    let prefix = format!("{name}=\"");
+    let Some(start) = tag.find(&prefix) else {
+        return String::new();
+    };
+    let vstart = start + prefix.len();
+    let tail = &tag[vstart..];
+    let Some(end) = tail.find('"') else {
+        return String::new();
+    };
+    tail[..end].to_string()
+}
+
+/// 去掉 HTML 标签，保留可见文本（label 可能含内嵌 `<em>` 等）。
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        if c == '<' {
+            in_tag = true;
+        } else if c == '>' {
+            in_tag = false;
+        } else if !in_tag {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// 实测线路 API 握手可用性。
@@ -374,6 +658,99 @@ var foreverUrls = [
             extract_nav_tails(html),
             vec!["qxeylvrkf.cc", "hvgbwwrxd.cc"]
         );
+    }
+
+    #[test]
+    fn parses_nav_channels_video_only() {
+        // 模拟官网导航：data-nav-key 以 video_ 开头的才是视频分类；
+        // 榜单(rank)/博客/网址/APP 等 data-nav-key 不是 video_ 开头的应被过滤掉。
+        let html = r#"
+            <div id="hg-home-nav-list">
+            <a class="x" data-nav-key="home" data-nav-name="首页" href="/">首页</a>
+            <a class="x" data-nav-key="video_original" data-nav-name="黄果原创" data-nav-route="original" href="/original/">黄果原创</a>
+            <a class="x" data-nav-key="video_category_24" data-nav-name="AI短剧" data-nav-route="ai-duanju" href="/ai-duanju/">AI短剧</a>
+            <a class="x" data-nav-key="video_category_25" data-nav-name="AI漫剧" data-nav-route="ai-manju" href="/ai-manju/">AI漫剧</a>
+            <a class="x" data-nav-key="topic" data-nav-name="专题" href="/topics/">专题</a>
+            <a class="x" data-nav-key="rank" data-nav-name="排行榜" href="/ranks/hot/">排行榜</a>
+            <a class="x" data-nav-key="community" data-nav-name="博客" href="/blog/">博客</a>
+            </div>
+        "#;
+        let items = parse_nav_channels(html);
+        let cates: Vec<String> = items
+            .iter()
+            .map(|v| v.get("cate").and_then(|c| c.as_str()).unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(cates, vec!["original", "ai-duanju", "ai-manju"]);
+        // name 取 <a> 文本（label），不用 data-nav-name
+        assert_eq!(items[0].get("name").and_then(|n| n.as_str()), Some("黄果原创"));
+    }
+
+    #[test]
+    fn nav_channels_no_anchor_returns_empty() {
+        // 没有导航锚点 → 空（触发兜底）
+        assert!(parse_nav_channels("<div>no anchor here</div>").is_empty());
+    }
+
+    #[test]
+    fn nav_channels_route_missing_uses_href() {
+        // 没有 data-nav-route 时用 href 去斜杠取第一段
+        let html = r#"
+            <div id="hg-home-nav-list">
+            <a data-nav-key="video_x" href="/ai-duanju/">AI短剧</a>
+            </div>
+        "#;
+        let items = parse_nav_channels(html);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get("cate").and_then(|c| c.as_str()), Some("ai-duanju"));
+    }
+
+    #[test]
+    fn extract_nav_hosts_picks_share_hosts() {
+        // 模拟 hgai10.com：data-route-share-host 是带随机前缀的完整在线 host；
+        // 同时存在 data-route-prefix-tail（根域）应被 extract_nav_hosts 忽略。
+        let html = r#"
+            <article class="route-card" data-url="https://11782.qxeylvrkf.cc" data-route-share-host="11782.qxeylvrkf.cc" data-route-prefix-tail="qxeylvrkf.cc"></article>
+            <article class="route-card" data-url="https://9d8c4a.hvgbwwrxd.cc" data-route-share-host="9d8c4a.hvgbwwrxd.cc" data-route-prefix-tail="hvgbwwrxd.cc"></article>
+        "#;
+        let hosts = extract_nav_hosts(html);
+        assert_eq!(hosts, vec!["11782.qxeylvrkf.cc", "9d8c4a.hvgbwwrxd.cc"]);
+        // 没有 share-host 时返回空（退回 prefix-tail 拼接）
+        assert!(extract_nav_hosts(r#"<a data-route-prefix-tail="x.cc"></a>"#).is_empty());
+    }
+
+    #[test]
+    fn build_mirror_items_empty_subs_outputs_hosts_as_is() {
+        // subs 为空 → 只输出 host 本身（完整在线线路），不拼大学子域
+        let items = build_mirror_items(
+            vec!["11782.qxeylvrkf.cc".to_string()],
+            Vec::new(),
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get("url").and_then(|u| u.as_str()), Some("https://11782.qxeylvrkf.cc"));
+    }
+
+    /// 联网测试：跑完整「获取最新网址 + 自动挑可用线路」自愈链。
+    /// `cargo test --lib -- --ignored lines::tests::refresh_live -- --nocapture`
+    #[tokio::test]
+    #[ignore = "联网测试：拉导航源并探测线路，手动用 --ignored 运行"]
+    async fn refresh_live() {
+        let v = refresh().await;
+        println!("{}", serde_json::to_string_pretty(&v).expect("json"));
+        // 结构键齐全
+        for k in ["picked", "source", "candidates", "ok_count", "probes"] {
+            assert!(v.get(k).is_some(), "missing {k}");
+        }
+    }
+
+    /// 联网测试：请求当前官网页脚频道清单。
+    /// `cargo test --lib -- --ignored lines::tests::public_categories_live -- --nocapture`
+    #[tokio::test]
+    #[ignore = "联网测试：请求官网页脚频道，手动用 --ignored 运行"]
+    async fn public_categories_live() {
+        match public_categories().await {
+            Ok(v) => println!("{}", serde_json::to_string_pretty(&v).expect("json")),
+            Err(e) => println!("fallback 触发: {e} => {}", fallback_categories()),
+        }
     }
 
     /// 手动跑：`cargo test --lib -- --ignored lines::tests::mirrors_live -- --nocapture`

@@ -5,10 +5,15 @@ node_modules/
 # 构建产物
 dist/
 dist-ssr/
+dist-android/
+dist-mobile/
 test-results/
 src-tauri/target/
 src-tauri/gen/
 *.local
+
+# 本地离线工具链（node / jdk / android-sdk / mingw / rust / pnpm-store）
+tools/
 
 # 编辑器 / 系统
 .vscode/*
