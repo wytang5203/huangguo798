@@ -1,5 +1,6 @@
 mod api;
 mod edge_crypto;
+mod license;
 mod lines;
 mod logging;
 #[cfg(target_os = "macos")]
@@ -148,6 +149,8 @@ pub fn run() {
             api::line_probe,
             api::line_refresh,
             api::check_update,
+            license::license_status,
+            license::license_activate,
             api::open_url,
             api::set_orientation,
             api::api_login,

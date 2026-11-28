@@ -10,6 +10,7 @@ import Profile from "./pages/Profile";
 import SettingsPage from "./pages/Settings";
 import Feed from "./components/Feed";
 import { PostsPage, PostDetail } from "./pages/Posts";
+import Activate from "./pages/Activate";
 import UpdateCenter from "./components/UpdateCenter";
 import { ToastHost } from "./components/ui";
 import { DesktopRail, DesktopTitleBar } from "./components/DesktopChrome";
@@ -280,6 +281,26 @@ export default function App() {
     }, 2500);
     return () => window.clearTimeout(t);
   }, []);
+
+  /* —— 离线激活门禁 ——
+     未激活时整页只显示激活页，任何页面都进不去；激活状态存在本地。 */
+  const [lic, setLic] = useState<"checking" | "ok" | "need">("checking");
+  useEffect(() => {
+    let alive = true;
+    invoke<{ activated: boolean }>("license_status")
+      .then((s) => { if (alive) setLic(s?.activated ? "ok" : "need"); })
+      .catch(() => { if (alive) setLic("need"); });
+    return () => { alive = false; };
+  }, []);
+
+  if (lic === "checking") {
+    return (
+      <div className="absolute inset-0 flex items-center justify-center bg-canvas">
+        <div className="w-9 h-9 spinner" />
+      </div>
+    );
+  }
+  if (lic === "need") return <Activate onDone={() => setLic("ok")} />;
 
   return (
     <>

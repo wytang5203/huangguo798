@@ -34,5 +34,8 @@ Thumbs.db
 # API
 docs/API.md
 
+# 激活码表（绝不能进仓库，否则等于把 1000 个码公开）
+licenses/
+
 # Agent instructions (local)
 AGENTS.md

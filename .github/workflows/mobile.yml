@@ -57,6 +57,21 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      # 激活码表不入库（public 仓库），构建前从 secret 解出来
+      - name: 写入激活码表
+        shell: bash
+        env:
+          CODES_B64: ${{ secrets.HG_LICENSE_CODES_B64 }}
+        run: |
+          mkdir -p licenses
+          if [ -n "${CODES_B64:-}" ]; then
+            echo "$CODES_B64" | base64 -d | tr -d '\r' > licenses/codes.txt
+            echo "codes=$(wc -l < licenses/codes.txt)"
+          else
+            echo "::warning::未配置 HG_LICENSE_CODES_B64，激活码表为空（没人能激活！）"
+            : > licenses/codes.txt
+          fi
+
       - name: 生成 Android 工程
         run: pnpm tauri android init --ci
 
@@ -122,6 +137,20 @@ jobs:
           key: ios-build
 
       - run: pnpm install --frozen-lockfile
+
+      - name: 写入激活码表
+        shell: bash
+        env:
+          CODES_B64: ${{ secrets.HG_LICENSE_CODES_B64 }}
+        run: |
+          mkdir -p licenses
+          if [ -n "${CODES_B64:-}" ]; then
+            echo "$CODES_B64" | base64 -d | tr -d '\r' > licenses/codes.txt
+            echo "codes=$(wc -l < licenses/codes.txt)"
+          else
+            echo "::warning::未配置 HG_LICENSE_CODES_B64，激活码表为空（没人能激活！）"
+            : > licenses/codes.txt
+          fi
 
       - name: 初始化 iOS Xcode 工程 + 横竖屏/ATS 配置
         run: |
@@ -192,6 +221,20 @@ jobs:
           key: windows-x64
 
       - run: pnpm install --frozen-lockfile
+
+      - name: 写入激活码表
+        shell: bash
+        env:
+          CODES_B64: ${{ secrets.HG_LICENSE_CODES_B64 }}
+        run: |
+          mkdir -p licenses
+          if [ -n "${CODES_B64:-}" ]; then
+            echo "$CODES_B64" | base64 -d | tr -d '\r' > licenses/codes.txt
+            echo "codes=$(wc -l < licenses/codes.txt)"
+          else
+            echo "::warning::未配置 HG_LICENSE_CODES_B64，激活码表为空（没人能激活！）"
+            : > licenses/codes.txt
+          fi
 
       # MSVC：WebView2Loader 静态链接，exe 自包含，不需要额外 dll
       - name: 构建（NSIS 安装包 + 便携包）
