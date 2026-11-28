@@ -31,7 +31,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDM0MTJEMEQxOEM4ODBDNTkKUldSWkRJaU0wZEFTTlB6Ty9YUkcxSHI4alRadGlkbGc5bnF6QUY5aDFOODI2L0kxYVBhVE5LeUkK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFCRjc3RDBGNUY2MjZGQzQKUldURWIySmZEMzMzcThhRjc4SktzR2Fua2NBQ1YzTXA2U0FxanAreHlGRVM3R0dLV2dlN08vc1kK",
       "endpoints": [
         "https://github.com/Kepler16f/HGhub/releases/latest/download/latest.json"
       ]
