@@ -67,7 +67,11 @@ jobs:
         run: |
           mkdir -p artifacts
           V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          cp src-tauri/gen/android/app/build/outputs/apk/arm64/debug/*.apk "artifacts/HGhub_${V}_arm64_debug.apk"
+          # flavor 目录随 tauri/ndk 版本会变（arm64 / universal …），不要写死
+          APK="$(find src-tauri/gen/android/app/build/outputs/apk -name 'app-*-debug.apk' | head -n1)"
+          test -n "$APK"
+          ABI="$(basename "$APK" | sed -E 's/^app-(.*)-debug\.apk$/\1/')"
+          cp "$APK" "artifacts/黄果短剧_${V}_${ABI}_debug.apk"
           ls -lh artifacts
 
       - uses: actions/upload-artifact@v4
@@ -128,14 +132,13 @@ jobs:
       - name: 校验 IPA 已编入「分类与官网同步」新命令
         shell: bash
         run: |
-          # api_categories / public_categories 是 Rust 命令，编进 Rust 库
-          # （libhuangguo_client_lib.dylib，或内嵌进 .app 可执行文件）。
-          # 若二进制里找不到这些字符串，说明没编进当前源码，应让构建失败。
-          BIN="$(find build_output/Build/Products/release-iphoneos -name '*.dylib' 2>/dev/null | head -n1)"
-          if [ -z "$BIN" ]; then
-            BIN="$(find build_output/Build/Products/release-iphoneos -path '*.app/*' -type f -perm +111 2>/dev/null | grep -vE '\.(js|json|html|txt|png|jpg|car)$' | head -n1)"
-          fi
-          test -n "$BIN"
+          # 直接从 .app 里按 CFBundleExecutable 找主二进制（与打包脚本同一套定位），
+          # 之前用 find+perm 猜路径，容易选到别的东西导致误报。
+          PRODUCT_NAME="$(node -p "require('./src-tauri/tauri.conf.json').productName")"
+          APP="$PWD/build_output/Build/Products/release-iphoneos/${PRODUCT_NAME}.app"
+          test -d "$APP"
+          BIN="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          test -s "$BIN"
           for s in api_categories public_categories hg-home-nav-list; do
             if ! strings "$BIN" 2>/dev/null | grep -qF "$s"; then
               echo "ERROR: 二进制缺少 $s，未编入最新代码" >&2
