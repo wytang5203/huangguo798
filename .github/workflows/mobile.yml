@@ -139,9 +139,11 @@ jobs:
           test -d "$APP"
           BIN="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
           test -s "$BIN"
+          # 直接对二进制做 grep -a（不再用 strings | grep：
+          # grep -q 提前关管道会让 strings 收到 SIGPIPE，判定不可靠）
           for s in api_categories public_categories hg-home-nav-list; do
-            if ! strings "$BIN" 2>/dev/null | grep -qF "$s"; then
-              echo "ERROR: 二进制缺少 $s，未编入最新代码" >&2
+            if ! grep -aqF "$s" "$BIN"; then
+              echo "ERROR: binary missing [$s], code not compiled in" >&2
               exit 1
             fi
           done
