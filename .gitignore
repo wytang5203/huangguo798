@@ -9,6 +9,7 @@ dist-android/
 dist-mobile/
 dist-ios/
 dist-windows/
+dist-ci/
 test-results/
 src-tauri/target/
 src-tauri/gen/

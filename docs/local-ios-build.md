@@ -36,7 +36,9 @@ dist-mobile/HGhub_1.2.3_ios.ipa
 做法是让构建发生在**远端**（两个 job 跑同一个 commit）：
 
 - 新增的工作流 `.github/workflows/mobile.yml`（手动触发，**不需要任何签名 secret**）
-  在 `ubuntu-latest` 上出 Android debug APK、在 `macos-latest` 上出 iOS 未签名 IPA；
+  在 `ubuntu-latest` 上出 Android debug APK、在 `macos-15-intel` 上出 iOS 未签名 IPA
+  （**不要用 `macos-latest`**：它已是 arm64 运行器，容量紧张时排队 15 分钟就被取消，
+  详见 `docs/github-actions-build.md`）；
 - 仓库原有的 `.github/workflows/release.yml`（`workflow_dispatch` 手动跑也行）会把
   Android（按 ABI 分包 + 用 `ANDROID_KEY_*` secret 正式签名）、iOS、macOS、Windows、Linux 全出，
   需要先在仓库配置 4 个 Android 签名 secret。
@@ -79,13 +81,18 @@ bash scripts/build-ios-unsigned.sh 1.2.3
 
 ## 方式二：没有 Mac，用 GitHub Actions 的 macOS 机器（免费）
 
-仓库里已经有现成的工作流 `.github/workflows/build-ios.yml`，跑在 `macos-latest` 上，产出未签名 IPA：
+**首选 `.github/workflows/mobile.yml` 的 `ios` job**：三端一起出、只上传 Artifact、不发 Release，
+完整操作与踩坑记录见 [`docs/github-actions-build.md`](./github-actions-build.md)。
 
-1. 把本项目推到你自己的 GitHub 仓库（当前这个目录**不是 git 仓库**，需要先 `git init` / 或 fork 上游）；
-2. 打开仓库 **Actions → Build iOS IPA → Run workflow**（该 workflow 配置了 `workflow_dispatch` 手动触发）；
-3. 跑完在 **Artifacts** 里下载 `HGhub-iOS-IPA`（里面是 `artifacts/HGhub_<版本>_ios.ipa`）。
+另有一个只出 iOS 的 `.github/workflows/build-ios.yml`（tag `v*-ios` 触发、会写 Release），
+它仍用 `macos-latest`，同样会遇到下面说的 arm64 容量问题。以 `mobile.yml` 为例，产出未签名 IPA 的步骤是：
 
-该工作流的步骤与方式一基本一致：版本号对齐 → `pnpm install` → `tauri ios init --ci` → 用 PlistBuddy 写入横竖屏方向与 ATS 配置 → `scripts/build-ios-unsigned.sh` → 上传产物。
+1. 代码推到 `wytang5203/huangguo798` 的 `main`（本目录已是 git 仓库，直接 `git push`）；
+2. 打开仓库 **Actions → Build All (Windows + APK + IPA) → Run workflow**（`workflow_dispatch` 手动触发）；
+3. 跑完在 **Artifacts** 下载 `ios-unsigned`（里面是 `HGhub_<版本>_ios.ipa`），
+   或用 `docs/github-actions-build.md` 第五节里的 PowerShell 脚本直接拉到 `dist-ci\`。
+
+该 job 的步骤与方式一基本一致：版本号对齐 → `pnpm install` → `tauri ios init --ci` → 用 PlistBuddy 写入横竖屏方向与 ATS 配置 → `scripts/build-ios-unsigned.sh` → 校验二进制 → 上传产物。
 
 ## 两端产物对照
 
