@@ -114,7 +114,10 @@ jobs:
   # ================= iOS：未签名 IPA =================
   ios:
     name: iOS IPA (unsigned)
-    runs-on: macos-latest
+    # macos-latest 现在是 arm64 运行器，容量紧张时排队超过 15 分钟会被取消
+    # （annotation: job was not acquired by Runner ... after multiple attempts）。
+    # Intel 运行器是 x86_64，xcodebuild -sdk iphoneos 交叉编译 arm64 真机包没有区别。
+    runs-on: macos-15-intel
     env:
       APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
     steps:
