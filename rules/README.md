@@ -1,13 +1,14 @@
 # HGhub 分流规则
 
-统计日期：2026-11-17。包含 8 条域名后缀规则和 3 条精确域名规则；没有已确认的固定服务端 IP/CIDR。规则只决定流量如何分流，不改变应用的账号信任或正文清洗策略。
+统计日期：2026-12-04。包含 9 条域名后缀规则和 3 条精确域名规则；没有已确认的固定服务端 IP/CIDR。规则只决定流量如何分流，不改变应用的账号信任或正文清洗策略。
 
 ## 域名来源
 
 | 匹配方式 | 域名 / 后缀 | 用途及证据 |
 | --- | --- | --- |
-| 后缀 | `huangguoai.com` | 固定 API 线路 1，正文相对 URL 的基址；`src-tauri/src/net.rs`、`src/html.ts` |
-| 后缀 | `huangguoai.ai` | 固定 API 线路 2；`src-tauri/src/lines.rs` |
+| 后缀 | `hgai10.com` | 默认 API 线路（国内免代理直连），正文相对 URL 的基址；`src-tauri/src/net.rs`、`server/src/config.mjs`、`src/html.ts` |
+| 后缀 | `huangguoai.com` | 旧固定线路，仅用于兼容旧 token；`src-tauri/src/net.rs` |
+| 后缀 | `huangguoai.ai` | 静态地址导航页（非业务线路）；`src-tauri/src/lines.rs` |
 | 精确 | `huang-guo.pages.dev` | 镜像发布页及其 `publish.js`（2026-11-17 起，旧页 `huangguoai.pages.dev` 已下线）；`src-tauri/src/lines.rs` |
 | 后缀 | `drleao.cn` | 图片 CDN 样本 `pic.drleao.cn`；`src-tauri/src/media.rs` 联网测试 |
 | 后缀 | `hzjvlo.cn` | 视频 CDN 样本 `yd-lphu-hls.hzjvlo.cn`；`src-tauri/src/media.rs` 联网测试 |

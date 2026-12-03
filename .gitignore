@@ -7,6 +7,8 @@ dist/
 dist-ssr/
 dist-android/
 dist-mobile/
+dist-ios/
+dist-windows/
 test-results/
 src-tauri/target/
 src-tauri/gen/
@@ -39,3 +41,9 @@ licenses/
 
 # Agent instructions (local)
 AGENTS.md
+
+# 本地 Node 运行时（Web 版开发用，勿提交）
+.tools/
+
+# Web 服务端运行时数据（会话 / 线路 / 诊断日志 / 激活状态）
+server/data/

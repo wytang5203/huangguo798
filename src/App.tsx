@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, type Page, type Tab } from "./store";
 import { isMobile, selfTest } from "./api";
-import { addPluginListener, invoke } from "@tauri-apps/api/core";
+import { addPluginListener, invoke, isTauri } from "./transport";
 import { runBack } from "./back";
 import Home from "./pages/Home";
 import Search, { RankPage } from "./pages/Search";
@@ -163,7 +163,7 @@ function DesktopShell() {
         <ShellInner collapsed={collapsed || theater} theater={theater} />
       </div>
       {/* 边缘缩放热区只对无边框窗口（Windows）有效，macOS 走原生窗口边框 */}
-      {platform === "windows" && <ResizeHandles />}
+      {isTauri && platform === "windows" && <ResizeHandles />}
     </div>
   );
 }

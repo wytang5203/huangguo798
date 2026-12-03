@@ -113,8 +113,8 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
     }
   }, [toast, bumpLineVersion]);
 
-  /* 首次加载必须等线路门闸放开（全平台一致）：默认主站 huangguoai.com 在大陆需代理，
-     启动会先探当前线路 / 取最新网址拿到可直连线路，否则首屏白转十几秒。
+  /* 首次加载必须等线路门闸放开（全平台一致）：默认线路 hgai10.com 国内可直连，
+     但可能临时失效，启动会先探当前线路 / 取最新网址拿到可用线路，否则首屏白转十几秒。
      门闸期间若已切过线路（lineVersion > 0），首次加载交给下面的换线路 effect。 */
   useEffect(() => {
     if (!lineReady || lineVersion !== 0 || itemsRef.current.length) return;

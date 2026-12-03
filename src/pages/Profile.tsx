@@ -18,7 +18,7 @@ export default function Profile({ wide }: { wide: boolean }) {
   const progressOf = (id: number) => (tab === "history" ? history.find((h) => h.id === id) : undefined);
 
   /* 收藏/历史的封面要联网取详情，必须等线路门闸放开：
-     默认主站 huangguoai.com 在大陆需代理，否则启动时这些请求会白等到网络层超时。 */
+     线路失效时直连请求会白等到网络层超时（默认 hgai10.com 国内可直连，但可能临时失效）。 */
   useEffect(() => {
     let alive = true;
     if (!lineReady || !ids.length) { setCards([]); return; }

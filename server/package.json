@@ -1,0 +1,15 @@
+{
+  "name": "hghub-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "HGhub 的 Web 版服务端：复用桌面端业务逻辑，提供 RPC + 媒体代理 + 静态托管",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "dev": "node --watch src/index.mjs",
+    "check": "node --check src/index.mjs && node --check src/edge.mjs && node --check src/media.mjs"
+  }
+}

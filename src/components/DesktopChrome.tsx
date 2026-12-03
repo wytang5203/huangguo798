@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useStore, type Tab } from "../store";
+import { isTauri } from "../transport";
 import { APP_VERSION } from "../api";
 import { Avatar } from "./ui";
 import {
@@ -17,6 +18,7 @@ export function DesktopTitleBar({ collapsed, onToggle }: { collapsed: boolean; o
   const [nativeFs, setNativeFs] = useState(false);
 
   useEffect(() => {
+    if (!isTauri) return;
     let un: (() => void) | undefined;
     const sync = () => {
       appWindow().isMaximized().then(setMaxed).catch(() => {});
@@ -30,7 +32,10 @@ export function DesktopTitleBar({ collapsed, onToggle }: { collapsed: boolean; o
 
   return (
     <header className={`win-titlebar ${nativeFs ? "is-native-fs" : ""}`} data-tauri-drag-region
-      onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest("button")) appWindow().toggleMaximize().catch(() => {}); }}>
+      onDoubleClick={(e) => {
+        if (!isTauri || (e.target as HTMLElement).closest("button")) return;
+        appWindow().toggleMaximize().catch(() => {});
+      }}>
       <div className="win-wordmark" data-tauri-drag-region>
         <Logo size={24} />
         <span>HG<span className="win-wordmark-light">hub</span></span>
@@ -45,8 +50,8 @@ export function DesktopTitleBar({ collapsed, onToggle }: { collapsed: boolean; o
       <button className="win-caption-tool" aria-label="搜索" onClick={() => setTab("search")}>
         <ISearch size={17} strokeWidth={1.7} />
       </button>
-      {/* macOS 用系统自带的红绿灯（titleBarStyle: Overlay），不画自绘按钮 */}
-      {platform !== "macos" && (
+      {/* macOS 用系统自带的红绿灯（titleBarStyle: Overlay），不画自绘按钮；Web 版交给浏览器 */}
+      {isTauri && platform !== "macos" && (
         <div className="win-caption-buttons">
           <button aria-label="最小化" onClick={() => appWindow().minimize().catch(() => {})}><IMinus size={15} strokeWidth={1.5} /></button>
           <button aria-label={maxed ? "还原" : "最大化"} onClick={() => appWindow().toggleMaximize().catch(() => {})}>
@@ -111,7 +116,9 @@ export function DesktopRail({ collapsed }: { collapsed: boolean }) {
               <small>收藏与观看记录只存在本机</small>
             </span>
           </button>
-          <span className="win-sidebar-version">黄果短剧 for {platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows"} {APP_VERSION}</span>
+          <span className="win-sidebar-version">
+            黄果短剧 {isTauri ? `for ${platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows"}` : "Web"} {APP_VERSION}
+          </span>
         </div>
       </div>
     </nav>

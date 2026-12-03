@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "./transport";
 import type {
   CategoryItem, CommentPage, Detail, Paged, PlayInfo, Post, RankItem, User, VideoCard,
 } from "./types";
@@ -19,6 +19,8 @@ export const isMacos = !isIos && /Macintosh|Mac OS X/i.test(ua);
 export const isLinux = !isAndroid && !isIos && /Linux/i.test(ua);
 export const platform: "android" | "ios" | "windows" | "macos" | "linux" =
   isAndroid ? "android" : isIos ? "ios" : isMacos ? "macos" : isLinux ? "linux" : "windows";
+/** 界面展示用：Web 版不冒充桌面平台 */
+export const platformLabel: string = isTauri ? platform : "web";
 /** 移动端（安卓 / iOS）共用触屏界面 */
 export const isMobile = isAndroid || isIos;
 
@@ -26,7 +28,11 @@ export const isMobile = isAndroid || isIos;
  *  Windows / Android → `http://<scheme>.localhost`
  *  macOS / iOS / Linux → `<scheme>://localhost`
  *  Rust 侧 `src-tauri/src/lib.rs` 里改写 m3u8 用的 scheme 必须与此一致。 */
-export const LOCAL = isMacos || isIos || isLinux ? "hg://localhost" : "http://hg.localhost";
+export const LOCAL = isTauri
+  ? isMacos || isIos || isLinux
+    ? "hg://localhost"
+    : "http://hg.localhost"
+  : "/hg";
 
 /** src 是否已是本地协议地址（避免在详情页把代理地址再包一层） */
 export const isLocalMedia = (src: string) => src.startsWith(`${LOCAL}/`);
@@ -64,7 +70,9 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   try {
     return (await invoke(cmd, args)) as T;
   } catch (e) {
-    const msg = typeof e === "string" ? e : "请求失败，请检查网络";
+    // 桌面端 Tauri 抛 string，Web 端 webInvoke 抛 Error：两者都要透出真实原因，
+    // 否则 Web 端会把「分类不存在」「未激活」等业务错误统一显示成「请求失败，请检查网络」。
+    const msg = typeof e === "string" ? e : e instanceof Error ? e.message : "请求失败，请检查网络";
     // 落盘完整错误链（dns error / connection refused / 证书错误…），toast 只显示截断版
     logLine(`[api] ${cmd} → ${msg}`);
     const status = /^HTTP (\d{3})\b/.exec(msg)?.[1];

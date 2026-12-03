@@ -103,6 +103,11 @@ export default defineConfig({
     host: host || false,
     hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
     watch: { ignored: ["**/src-tauri/**"] },
+    // 开发模式：业务 RPC 与媒体代理转给 node server/src/index.mjs
+    proxy: {
+      "/rpc": { target: "http://127.0.0.1:8787", changeOrigin: false },
+      "/hg": { target: "http://127.0.0.1:8787", changeOrigin: false },
+    },
   },
   envPrefix: ["VITE_", "TAURI_ENV_*"],
   build: {

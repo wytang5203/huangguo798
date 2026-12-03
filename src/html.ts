@@ -1,8 +1,8 @@
 import { LOCAL } from "./api";
 import DOMPurify from "dompurify";
 
-/** 站点根地址：正文里的相对路径要补全 */
-const SITE = "https://huangguoai.com";
+/** 站点根地址：正文里的相对路径要补全（与默认线路保持一致） */
+const SITE = "https://hgai10.com";
 // 启动前默认严格；有效状态只由 Rust app_boot / security_set 返回值更新。
 let strictSecurity = true;
 

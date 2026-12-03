@@ -2,7 +2,7 @@
 
 ## 0. 最省事的办法：直接下载官方已发布的 IPA
 
-上游 [Kepler16f/HGhub](https://github.com/Kepler16f/HGhub) 的 `v1.2.3` Release 里已经同时提供：
+原始发行来源 [Kepler16f/HGhub](https://github.com/Kepler16f/HGhub) 的 `v1.2.3` Release 里已经同时提供（当前维护仓库是 [wytang5203/huangguo798](https://github.com/wytang5203/huangguo798)，两者不是同一个仓库）：
 
 | 文件 | 大小 | 说明 |
 | :--- | :--- | :--- |

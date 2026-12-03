@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { APP_VERSION, platform } from "../api";
+import { invoke } from "../transport";
+import { APP_VERSION, platformLabel } from "../api";
 
 /** 离线激活页：未激活时全屏挡住，输入 8 位激活码后放行。 */
 export default function Activate({ onDone }: { onDone: () => void }) {
@@ -61,7 +61,7 @@ export default function Activate({ onDone }: { onDone: () => void }) {
         </button>
 
         <div className="mt-6 text-[10.5px] text-dim text-center">
-          黄果短剧 {APP_VERSION} · {platform === "android" ? "Android" : platform === "ios" ? "iOS" : platform === "macos" ? "macOS" : platform === "linux" ? "Linux" : "Windows"}
+          黄果短剧 {APP_VERSION} · {platformLabel === "web" ? "Web" : platformLabel === "android" ? "Android" : platformLabel === "ios" ? "iOS" : platformLabel === "macos" ? "macOS" : platformLabel === "linux" ? "Linux" : "Windows"}
         </div>
       </div>
     </div>

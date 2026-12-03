@@ -30,8 +30,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// 默认上游（固定线路 1）。
-pub const DEFAULT_BASE: &str = "https://huangguoai.com";
+/// 默认上游（固定线路 1）：国内可直连，与 Web 端 server/src/config.mjs 保持一致。
+pub const DEFAULT_BASE: &str = "https://hgai10.com";
 
 /// 当前上游基址（不带结尾斜杠）。可在设置里切到固定线路 2 或镜像线路，运行时立即生效。
 static BASE: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(DEFAULT_BASE.to_string()));
@@ -60,11 +60,12 @@ pub fn normalize_base(raw: &str) -> Option<String> {
 
 /// 远端发布页只提供游客镜像，不能扩展账号密码的信任范围。
 /// 2026-11-27：`huangguoai.ai` 已调整为静态地址导航页，不再提供业务接口。
+/// 默认主站（`hgai10.com`）与老主站（`huangguoai.com`）都视为可信，后者保证旧 token 仍可用。
 pub fn trusted_auth_origin(origin: &str) -> bool {
-    origin == "https://huangguoai.com"
+    origin == DEFAULT_BASE || origin == "https://huangguoai.com"
 }
 
-/// 启动时读回上次选择的线路（文件不存在 / 内容坏了 / 旧导航域名就保持默认主站）。
+/// 启动时读回上次选择的线路（文件不存在 / 内容坏了 / 旧导航页或旧主站就保持默认 `hgai10.com`）。
 pub fn bind_base(dir: &std::path::Path) {
     network_policy::bind_security(dir);
     let path = dir.join("line.json");
@@ -74,7 +75,7 @@ pub fn bind_base(dir: &std::path::Path) {
                 .get("base")
                 .and_then(|x| x.as_str())
                 .and_then(normalize_base)
-                .filter(|u| u != "https://huangguoai.ai")
+                .filter(|u| u != "https://huangguoai.ai" && u != "https://huangguoai.com")
             {
                 if let Ok(mut cur) = BASE.write() {
                     *cur = next;

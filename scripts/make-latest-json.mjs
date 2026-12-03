@@ -25,7 +25,7 @@ const CANDIDATES = [
   { platform: "linux-x86_64", file: `HGhub_${version}_amd64.AppImage` },
 ];
 
-const base = `https://github.com/Kepler16f/HGhub/releases/download/${tag}`;
+const base = `https://github.com/wytang5203/huangguo798/releases/download/${tag}`;
 const platforms = {};
 
 for (const { platform, file } of CANDIDATES) {

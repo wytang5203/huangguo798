@@ -7,6 +7,7 @@ import { useSyncExternalStore } from "react";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { api, platform } from "./api";
+import { isTauri } from "./transport";
 
 export type UpdatePhase =
   | "idle"
@@ -36,7 +37,8 @@ export type UpdateState = {
 };
 
 const AUTO_KEY = "hghub_auto_update";
-const supported = platform === "windows" || platform === "macos" || platform === "linux";
+/** Web 版没有 updater 后端，和移动端一样回退到 GitHub Release 页面 */
+const supported = isTauri && (platform === "windows" || platform === "macos" || platform === "linux");
 
 function readAuto(): boolean {
   if (!supported) return false;

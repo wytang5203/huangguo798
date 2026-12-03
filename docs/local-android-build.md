@@ -101,8 +101,8 @@ Gradle 的下载源已改为腾讯云镜像（`src-tauri\gen\android\gradle\wrap
 
 ## 国内免代理获取最新线路（hgai10.com）
 
-主站 `huangguoai.com` 国内直连需代理。`https://hgai10.com` 是官方「官方最新地址入口」页
-（**国内免代理直连可用**），它用 `data-route-share-host` 列出**当下真正在线**的带随机前缀线路
+默认主站已统一为 `hgai10.com`（**国内免代理直连可用**），`huangguoai.com` 降为备用线路（大陆需代理）。
+`https://hgai10.com` 是官方「官方最新地址入口」页，它用 `data-route-share-host` 列出**当下真正在线**的带随机前缀线路
 （例 `11782.qxeylvrkf.cc` / `9d8c4a.hvgbwwrxd.cc`），比按根域拼大学子域更准。
 
 已把它加进「获取线路」回退链（`src-tauri/src/lines.rs`）：
@@ -118,12 +118,13 @@ Gradle 的下载源已改为腾讯云镜像（`src-tauri\gen\android\gradle\wrap
 > 验证：对 `hgai10.com` 实跑 `extract_nav_hosts` 解析出 `11782.qxeylvrkf.cc`、`9d8c4a.hvgbwwrxd.cc`；
 > 新 `.so` 含 `hgai10.com` / `data-route-share-host` 字符串（`tools\check-so.cjs` 校验）。
 
-## 移动端默认走 hgai10 最新线路（别先撞需代理的主站）
+## 四个端统一默认 hgai10.com
 
-国内直连时主站 `huangguoai.com` 打不开（要代理）。所以**移动端（android/ios）启动时**
-`src/store.tsx` 在 `api.boot()` 完成后自动调一次 `api.lineRefresh()`：拉 hgai10.com
-（国内免代理）拿当下在线线路，探测切到可用的一条，`bumpLineVersion` 让首页按新线路重载。
-桌面端（Windows）通常有代理，保留默认主站，不自动切。
+默认线路 `hgai10.com` 国内可直连，备用 `huangguoai.com` 需代理（仅作兜底 / 兼容旧 token）。
+线路固定清单在 `src-tauri/src/lines.rs` 的 `FIXED` 与 `server/src/lines.mjs` 的 `FIXED`，两边必须一致。
+
+`src/store.tsx` 的启动门闸对**全平台一致**：先探当前线路，通就放行；不通再调
+`api.lineRefresh()`（导航页 + 固定线路一起探测）切到可用线路，`bumpLineVersion` 让首页按新线路重载。
 
 **判据双通道**（`src-tauri/src/lines.rs` 的 `refresh()`）：一条线路只要
 **「加密握手成功 OR 明文 GET /api/home 成功」任一**就算可用——因为加密握手对某些线路

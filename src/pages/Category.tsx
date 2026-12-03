@@ -96,7 +96,7 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
   }, []);
 
   // 首次进入：拉频道清单（与官方同步）。
-  // 必须等线路门闸放开：默认主站 huangguoai.com 在大陆需代理，
+  // 必须等线路门闸放开：默认线路 hgai10.com 国内可直连，但可能临时失效，
   // 否则启动时这条请求会白等到网络层超时（与首页 feed 抢同一条不通的线路）。
   useEffect(() => {
     if (!lineReady) return;

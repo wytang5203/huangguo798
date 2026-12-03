@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./transport";
 import { api, platform as envPlatform } from "./api";
 import { isStrictSecurity, setStrictSecurity as setHtmlStrictSecurity } from "./html";
 import type { User } from "./types";
@@ -176,7 +176,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [securityPending, setSecurityPending] = useState(false);
   const [lineVersion, setLineVersion] = useState(0);
   /** 全平台统一：先「获取最新网址」拿到可直连线路，再放行首页等业务请求。
-   *  默认主站 `huangguoai.com` 大陆访问必须走代理，桌面端一样（无代理同样白等超时）。 */
+   *  默认线路 `hgai10.com` 国内可直连，但线路会轮换失效，失效时直连请求会白等到超时。 */
   const [lineReady, setLineReady] = useState(false);
   const toastSeq = useRef(0);
 
@@ -217,11 +217,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const bumpLineVersion = useCallback(() => setLineVersion((v) => v + 1), []);
 
-  /* 启动门闸（全平台一致）：默认主站 `huangguoai.com` 在大陆必须走代理。
+  /* 启动门闸（全平台一致）：默认线路 `hgai10.com` 国内可直连，但线路可能临时失效。
      首屏若直接对它发请求，会一直等到网络层超时（20s × 重试），表现为「转圈十几秒甚至更久」。
      流程：
      1) 先探当前线路（lineState → lineProbe）：通 → 直接放行。
-        这一步对桌面端很关键：有代理时主站本来就能通，不该为了"取最新网址"
+        这一步很关键：线路本来就能通时，不该为了"取最新网址"
         把线路切走再清 session（会无谓地把已登录用户踢下线）。
      2) 当前线路不通 → 「获取最新网址」（hgai10.com → 国内可直连线路）并自动切换。
      兜底：无论探测成败，最多等 LINE_GATE_MS 就放行，绝不把首屏永久卡住。 */

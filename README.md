@@ -1,5 +1,6 @@
 # HGhub (跨平台桌面与移动端社区移植增强版)
 
+> 🔗 **本项目仓库（当前维护 / 发布 / 自动更新）**：[https://github.com/wytang5203/huangguo798](https://github.com/wytang5203/huangguo798)  
 > 🔗 **原项目官方仓库 / Upstream Repository**：[https://github.com/Minireel/HGhub](https://github.com/Minireel/HGhub)  
 > 📌 **项目定位**：本项目派生（Fork）自官方源码，为社区全平台（macOS / Windows / Linux / iOS）预编译发行与体验增强版本。
 
@@ -15,7 +16,7 @@
 ## 🚀 快速下载安装包 (Releases)
 
 ### 💻 桌面端安装包
-👉 **[前往 GitHub Releases 页面下载最新全平台版 (v1.2.3)](https://github.com/Kepler16f/HGhub/releases/tag/v1.2.3)**
+👉 **[前往 GitHub Releases 页面下载最新全平台版 (v1.2.3)](https://github.com/wytang5203/huangguo798/releases/tag/v1.2.3)**
 
 | 操作系统 | 目标架构 | 软件包类型 | 下载文件名 | 适用设备 / 说明 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -30,7 +31,7 @@
 ---
 
 ### 📱 移动端安装包
-👉 **[前往 GitHub Releases 页面下载移动端安装包 (v1.2.3)](https://github.com/Kepler16f/HGhub/releases/tag/v1.2.3)**
+👉 **[前往 GitHub Releases 页面下载移动端安装包 (v1.2.3)](https://github.com/wytang5203/huangguo798/releases/tag/v1.2.3)**
 
 | 操作系统 | 软件包类型 | 下载文件名 | 适用平台 / 安装方式 |
 | :--- | :--- | :--- | :--- |
@@ -131,6 +132,76 @@ chmod +x HGhub_1.2.3_*.AppImage
 | 前端界面 | React 19、TypeScript、Vite、Tailwind CSS |
 | 播放核心 | hls.js (MSE / Native HLS 自动切换与缓存) |
 | 网络与解密 | reqwest、rustls、aes-128-cbc |
+
+---
+
+## 🌐 Web 版（浏览器访问）
+
+同一份前端 + 一个 Node 服务端，即可在浏览器里跑完整业务链路（推荐流、详情、播放、登录、线路切换）。
+浏览器无法直连上游（CORS 与防盗链），所以服务端承担了三件事：
+
+1. `POST /rpc/{cmd}`：对应桌面端的 `invoke`，内部复用 `dx150-edge-v1` 加密网关（ECDH P-256 + HKDF-SHA256 + AES-256-GCM）；
+2. `GET /hg/img|hls|seg?u=`：封面 AES-128-CBC 解密、m3u8 改写、分片透传；
+3. 静态托管 `dist/`（SPA fallback），并做按浏览器 Cookie 隔离的登录会话。
+
+### 本地开发
+
+```bash
+# 1) 安装前端依赖（已有 node_modules 可跳过）
+pnpm install
+
+# 2) 同时启动 Node 服务端(8787) 与 Vite(1420)，Vite 已代理 /rpc 与 /hg
+pnpm web:dev
+# 打开 http://localhost:1420 （Vite 首次预构建依赖后会自动刷新一次）
+```
+
+### 生产部署
+
+```bash
+pnpm build            # 类型检查 + vite build，产物在 dist/
+node server/src/index.mjs
+# 打开 http://127.0.0.1:8787
+```
+
+### 环境变量
+
+| 变量 | 说明 |
+| --- | --- |
+| `PORT` / `HOST` | 监听端口与地址，默认 `8787` / `127.0.0.1`（对外部署改 `0.0.0.0`） |
+| `HGHUB_PROXY` | 上游代理，如 `http://127.0.0.1:7890`；不填时自动读取 Windows 系统代理（与桌面端一致） |
+| `HGHUB_LICENSE_CODES` | 激活码表，逗号/换行/空格分隔（部署时注入，优先级最高） |
+| `HGHUB_CODES_FILE` | 码表文件路径；设置了就**只读这个文件**，便于容器挂载 |
+| `HGHUB_OPEN=1` | 跳过激活校验，仅供本地开发/内网自用，不要对外 |
+| `HGHUB_DATA_DIR` | 运行时数据目录，默认 `server/data`（会话、线路、诊断日志、激活状态） |
+| `HGHUB_DEBUG=1` | 打印 RPC / 媒体耗时日志 |
+
+### 激活码
+
+与桌面端一致：没有账号体系，靠 8 位激活码放行。码表查找顺序：
+
+1. `HGHUB_LICENSE_CODES`
+2. `HGHUB_CODES_FILE`（设置了就只读它）
+3. `server/data/codes.txt`
+4. `licenses/codes.txt`（与桌面端同一份，`licenses/` 不入库）
+
+启动日志会打印当前状态：`激活码: 已启用，码表 1000 个（来源 ...）`。
+**没有码表时不会开放访问**：页面会停在激活页，输入任何码都提示「服务端未配置激活码表」。
+激活状态按浏览器 Cookie(`hgsid`) 隔离，存在 `server/data/license.json`（带校验串，与桌面端一致），
+换浏览器需要重新激活；激活码本身不绑定设备，无法做一码一用。
+
+服务端同时做了命令级门禁：未激活的 `hgsid` 调用业务命令一律 403，
+只有 `license_status` / `license_activate` / `app_boot` / `check_update` / `open_url` 放行，避免绕过前端直接打 API。
+
+### Web 版与桌面端的差异
+
+- 无自动更新、无系统托盘、无窗口控制（浏览器标签页），更新入口回退到 GitHub Release 页面；
+- 没有登录：和桌面端一样是「本机用户」，收藏/历史只存在浏览器本地；
+- 激活状态存服务端并按浏览器隔离（桌面端是单用户全局 `license.json`）；
+- 严格模式仍生效：镜像线路只能游客浏览；
+- 播放仍是 hls.js + AES-128 分片，服务端对 key/分片做了内存缓存（不大于 64KB 的按 key 缓存，大分片最多缓存 36 片 / 4MB）。
+
+> 上游做了会话加密与防盗链，Web 版会把请求集中到服务端出口 IP，比桌面端更容易被限流。
+> 对外提供服务前请确认符合 [PolyForm Noncommercial 1.0.0](LICENSE)（禁止商业用途）。
 
 ---
 

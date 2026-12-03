@@ -6,14 +6,19 @@
 //!
 //! 2026-11-17：旧发布页 `huangguoai.pages.dev` 已下线，官方迁到 `huang-guo.pages.dev`；
 //! 镜像根域名也轮换为 `fvlelaqt.cc` / `bmikbxhi.cc`（从新 publish.js 自动读取，无需改代码）。
-//! 固定线路的 `huangguoai.com` / `.ai` 仍是官方声明的不变地址，但大陆网络通常需代理。
+//! 默认主站已改为 `hgai10.com`（国内免代理直连）；`huangguoai.com` 仅作旧 token 兼容，
+//! `huangguoai.ai` 已降级为静态导航页。
 
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 /// 固定线路：写死在客户端里，不依赖任何外部页面。
-/// 2026-11-27：`huangguoai.ai` 已改为静态导航页，移除出业务线路列表。
-pub const FIXED: [(&str, &str); 1] = [("固定线路（官方主站）", "https://huangguoai.com")];
+/// 四个端（Web / Windows / macOS / Android+iOS）统一：默认 hgai10.com（国内直连），
+/// 备用 huangguoai.com（旧官方主站，大陆通常需代理）。
+pub const FIXED: [(&str, &str); 2] = [
+    ("默认线路（国内直连）", "https://hgai10.com"),
+    ("备用线路（需代理）", "https://huangguoai.com"),
+];
 
 const PUBLISH_PAGE: &str = "https://huang-guo.pages.dev/";
 /// 「最新地址入口」导航页（用 `data-route-share-host` / `data-route-prefix-tail` 结构）。
@@ -273,6 +278,12 @@ pub async fn refresh() -> Value {
         return json!({ "picked": null, "source": source, "candidates": 0, "ok_count": 0, "probes": [] });
     }
     candidates.truncate(REFRESH_MAX_CANDIDATES);
+    // 固定线路始终参评（默认国内直连、备用需代理）：导航源与镜像全失效时仍有路可切。
+    for (_, url) in FIXED.iter() {
+        if !candidates.iter().any(|u| u.as_str() == *url) {
+            candidates.push((*url).to_string());
+        }
+    }
 
     // 2) 并发探测，带整体时间预算。
     //    判据放宽为「握手成功 OR 明文 GET /api/home 成功」任一即算可用：
