@@ -347,8 +347,100 @@ export const CHANNEL_TABS = {
 const ORIG_TTL = 5 * 60 * 1000;
 let origPool = { at: 0, all: [], manju: new Set() };
 
-/** 拉全量：先取第 1 页拿到总页数，剩余页并发拉（原创池 317 条 ≈ 2 页） */
-async function fetchAllPages(ctx, path, size = 200) {
+/**
+ * 官网原创页的展示顺序缓存。
+ *
+ * 官网 `/original/` 的首屏是**运营编排**（人工置顶 39 条），接口不返回这个顺序：
+ * `sort=hot/score/views/order` 等参数全部被服务端忽略，都退回同一套默认序，
+ * 排序规则也对不上 hot / score / created_at 任何一项。唯一可靠来源就是页面本身，
+ * 所以这里直接抓 SSR 的 `data-track-item-id`（列表容器内，正好每页 39 条，
+ * 容器外的推荐块不会被算进来）。
+ */
+const ORIG_ORDER_TTL = 10 * 60 * 1000;
+/** 顺序只补到前 4 页（约 156 条 ≈ 8 屏），更靠后的翻页按接口默认序，不值得为它多抓 5 个页面 */
+const ORIG_ORDER_FILL_PAGES = 4;
+const origOrder = new Map();
+
+/** 解析官网页：返回列表容器内的 id 顺序与总条数（容器从 `hg-card-grid` 到分页器为止） */
+function parseOrderPage(html) {
+  const start = html.indexOf('class="hg-card-grid');
+  if (start < 0) return { ids: [], total: 0 };
+  const end = html.indexOf("hg-channel-pager", start);
+  const seg = html.slice(start, end > start ? end : start + 200_000);
+  const ids = [];
+  for (const m of seg.matchAll(/data-track-item-id="(\d+)"/g)) ids.push(Number(m[1]));
+  const total = Number(/data-panel-total="(\d+)"/.exec(html)?.[1] || 0);
+  return { ids, total };
+}
+
+async function fetchOrderPage(url) {
+  const res = await net.get(url, 20_000, "text/html");
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+  return parseOrderPage(res.body.toString("utf8"));
+}
+
+const origFill = new Map();
+
+/**
+ * 官网 `/original/`、`/original/duanju/`、`/original/manju/` 的展示顺序。
+ *
+ * 首屏只等第 1 页（1 个请求，~1s），剩余页在后台串行补进缓存再把新顺序给出，
+ * 否则一次 9 页串行会把首屏拖到 7s 以上。
+ */
+export async function officialOriginalOrder(sub) {
+  const origin = net.base();
+  const key = `${origin}|${sub}`;
+  const hit = origOrder.get(key);
+  if (hit && Date.now() - hit.at < ORIG_ORDER_TTL) return hit.ids;
+
+  const seg = sub === "duanju" ? "duanju/" : sub === "manju" ? "manju/" : "";
+  const root = `${origin}/original/${seg}`;
+  const url = (n) => (n === 1 ? root : `${root}${n}/`);
+
+  const first = await fetchOrderPage(url(1));
+  const ids = [...first.ids];
+  const entry = { at: Date.now(), ids };
+  origOrder.set(key, entry);
+
+  const per = first.ids.length || 39;
+  const pages = Math.min(Math.max(1, Math.ceil((first.total || per) / per)), ORIG_ORDER_FILL_PAGES);
+  if (pages > 1 && !origFill.has(key)) {
+    const job = (async () => {
+      // 让首屏的接口请求先跑完：代理隧道并发有限，抢槽会把首屏从 1s 拖到 5s 以上
+      await new Promise((r) => setTimeout(r, 1500));
+      const seen = new Set(ids);
+      for (let n = 2; n <= pages; n += 1) {
+        const more = await fetchOrderPage(url(n)).catch(() => null);
+        if (!more) continue;
+        for (const id of more.ids) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          entry.ids.push(id);
+        }
+      }
+      entry.at = Date.now();
+    })().finally(() => origFill.delete(key));
+    origFill.set(key, job);
+  }
+  return ids;
+}
+
+/** 按官网顺序重排：命中的按官网位置前置，官网有但接口没给的（已下线）自然跳过，其余保持接口原序追加 */
+function applyOfficialOrder(list, ids) {
+  if (!ids.length) return list;
+  const pos = new Map();
+  ids.forEach((id, i) => {
+    if (!pos.has(id)) pos.set(id, i);
+  });
+  const head = [];
+  const tail = [];
+  for (const v of list) (pos.has(v.id) ? head : tail).push(v);
+  head.sort((a, b) => pos.get(a.id) - pos.get(b.id));
+  return [...head, ...tail];
+}
+
+/** 拉全量：先取第 1 页拿到总页数，剩余页并发拉（接口单页上限 100，原创池 317 条 = 4 页） */
+async function fetchAllPages(ctx, path, size = 100) {
   const url = (page) => `${path}${path.includes("?") ? "&" : "?"}page=${page}&size=${size}`;
   const first = await apiGet(ctx, url(1));
   const out = Array.isArray(first?.items) ? [...first.items] : [];
@@ -372,15 +464,25 @@ async function originalPoolData(ctx) {
   return origPool;
 }
 
-/** 原创短剧 = is_original 且不属于 ai-manju；原创漫剧 = 两者交集（与官网页面命中率 100%） */
+/**
+ * 原创列表：先用 is_original + ai-manju 集合切出总池（与官网页面命中率 100%），
+ * 再按官网 SSR 的展示顺序重排 —— 官网首屏是运营编排，只有页面本身能给出这个顺序。
+ */
 async function originalPage(ctx, sub, page, size) {
-  const pool = await originalPoolData(ctx);
-  const list =
+  // 池与页面顺序并行拉：两者互不依赖，串行会白等一个网络往返
+  const [pool, order] = await Promise.all([
+    originalPoolData(ctx),
+    officialOriginalOrder(sub).catch(() => []),
+  ]);
+  const baseList =
     sub === "manju"
       ? pool.all.filter((v) => pool.manju.has(v.id))
       : sub === "duanju"
         ? pool.all.filter((v) => !pool.manju.has(v.id))
         : pool.all;
+
+  const list = applyOfficialOrder(baseList, order);
+
   const start = (page - 1) * size;
   return {
     items: list.slice(start, start + size),
@@ -417,8 +519,9 @@ export async function api_category(args, ctx) {
     // 官网新增的未知频道：默认按分类列表接口透传，零代码跟随
     return apiGet(ctx, `/api/videos/category/${cate}?page=${page}&size=${size}`);
   }
-  if (spec.splitOriginal && (sub === "duanju" || sub === "manju")) {
-    return originalPage(ctx, sub, page, size);
+  // 原创频道三档（全部/短剧/漫剧）都要按官网页面顺序排，所以统一走本地池
+  if (spec.splitOriginal) {
+    return originalPage(ctx, sub || "all", page, size);
   }
   const extra = spec.subSort ? SUB_SORT[sub] || "" : "";
   const joiner = spec.path.includes("?") ? "&" : "?";

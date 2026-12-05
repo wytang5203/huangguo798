@@ -2,7 +2,11 @@
 
 use crate::net::{base, edge};
 use crate::session::SessionStore;
+use once_cell::sync::Lazy;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::State;
 use tauri_plugin_opener::OpenerExt;
 
@@ -595,30 +599,173 @@ async fn fetch_all_pages(state: &Api, path: &str) -> Result<Vec<Value>, String> 
     Ok(out)
 }
 
-/// 原创短剧 = is_original 且不属于 ai-manju；原创漫剧 = 两者交集（与官网页面命中率 100%）。
+/* ───────────────── 官网原创页的展示顺序 ───────────────── */
+
+/// 官网 `/original/` 首屏是**运营编排**（人工置顶 39 条），接口不返回这个顺序：
+/// `sort=hot/score/views/order` 等参数一律被服务端忽略，排序规则也对不上
+/// hot / score / created_at 任何一项。唯一可靠来源是页面本身，所以直接读 SSR 里
+/// 列表容器内的 `data-track-item-id`（正好每页 39 条，容器外的推荐块不会被算进来）。
+const ORIG_ORDER_TTL: Duration = Duration::from_secs(10 * 60);
+/// 顺序只补到前 4 页（约 156 条 ≈ 8 屏），更靠后的翻页用接口默认序。
+const ORIG_ORDER_FILL_PAGES: usize = 4;
+
+static ORIG_ORDER: Lazy<Mutex<HashMap<String, (Instant, Vec<i64>)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 解析官网页：返回列表容器（`hg-card-grid` 到分页器）内的 id 顺序与总条数。
+fn parse_order_page(html: &str) -> (Vec<i64>, usize) {
+    let start = match html.find("class=\"hg-card-grid") {
+        Some(s) => s,
+        None => return (Vec::new(), 0),
+    };
+    let end = html[start..]
+        .find("hg-channel-pager")
+        .map(|i| start + i)
+        .unwrap_or(html.len());
+    let seg = &html[start..end];
+
+    const MARK: &str = "data-track-item-id=\"";
+    let mut ids: Vec<i64> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(i) = seg[cursor..].find(MARK) {
+        let from = cursor + i + MARK.len();
+        let close = match seg[from..].find('"') {
+            Some(c) => from + c,
+            None => break,
+        };
+        if let Ok(id) = seg[from..close].parse::<i64>() {
+            ids.push(id);
+        }
+        cursor = close;
+    }
+
+    let total = html
+        .find("data-panel-total=\"")
+        .and_then(|i| {
+            let from = i + "data-panel-total=\"".len();
+            let close = from + html[from..].find('"')?;
+            html[from..close].parse::<usize>().ok()
+        })
+        .unwrap_or(0);
+    (ids, total)
+}
+
+async fn fetch_order_page(url: &str) -> Result<(Vec<i64>, usize), String> {
+    let resp = crate::net::get(url, Duration::from_secs(20), Some("text/html"), None).await?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let html = resp.text().await.map_err(|e| crate::net::err_text(&e))?;
+    Ok(parse_order_page(&html))
+}
+
+/// 官网 `/original/`、`/original/duanju/`、`/original/manju/` 的展示顺序；失败返回空（退回默认序）。
+/// 首屏只等第 1 页，其余页起后台任务串行补进缓存，避免一次 9 页把首屏拖到 7s 以上。
+async fn official_original_order(sub: &str) -> Vec<i64> {
+    let origin = crate::net::base();
+    let key = format!("{origin}|{sub}");
+    if let Ok(guard) = ORIG_ORDER.lock() {
+        if let Some((at, ids)) = guard.get(&key) {
+            if at.elapsed() < ORIG_ORDER_TTL {
+                return ids.clone();
+            }
+        }
+    }
+
+    let seg = match sub {
+        "duanju" => "duanju/",
+        "manju" => "manju/",
+        _ => "",
+    };
+    let root = format!("{origin}/original/{seg}");
+    let (first, total) = match fetch_order_page(&root).await {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+
+    let snapshot = first.clone();
+    if let Ok(mut guard) = ORIG_ORDER.lock() {
+        guard.insert(key.clone(), (Instant::now(), first.clone()));
+    }
+
+    let per = if first.is_empty() { 39 } else { first.len() };
+    let pages = ((total.max(per) + per - 1) / per).clamp(1, ORIG_ORDER_FILL_PAGES);
+    if pages > 1 {
+        let root_bg = root.clone();
+        tokio::spawn(async move {
+            let mut seen: HashSet<i64> = first.iter().copied().collect();
+            let mut ids = first;
+            for n in 2..=pages {
+                let url = format!("{root_bg}{n}/");
+                if let Ok((more, _)) = fetch_order_page(&url).await {
+                    for id in more {
+                        if seen.insert(id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = ORIG_ORDER.lock() {
+                guard.insert(key, (Instant::now(), ids));
+            }
+        });
+    }
+    snapshot
+}
+
+/// 按官网顺序重排：命中的按官网位置前置，官网有但接口没给的（已下线）自然跳过，其余保持接口原序。
+fn apply_official_order(list: Vec<Value>, ids: &[i64]) -> Vec<Value> {
+    if ids.is_empty() {
+        return list;
+    }
+    let pos: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let mut head: Vec<(usize, Value)> = Vec::new();
+    let mut tail: Vec<Value> = Vec::new();
+    for v in list {
+        let id = v.get("id").and_then(|i| i.as_i64()).unwrap_or(0);
+        match pos.get(&id) {
+            Some(i) => head.push((*i, v)),
+            None => tail.push(v),
+        }
+    }
+    head.sort_by_key(|(i, _)| *i);
+    head.into_iter().map(|(_, v)| v).chain(tail).collect()
+}
+
+/// 原创列表：先用 is_original + ai-manju 集合切出总池（与官网页面命中率 100%），
+/// 再按官网 SSR 的展示顺序重排 —— 官网首屏是运营编排，只有页面本身能给出这个顺序。
 async fn original_page(
     state: &Api,
     sub: &str,
     page: u32,
     size: u32,
 ) -> Result<Value, String> {
-    let all = fetch_all_pages(state, "/api/videos?is_original=1").await?;
-    let manju = fetch_all_pages(state, "/api/videos/category/ai-manju").await?;
-    let manju_ids: std::collections::HashSet<i64> = manju
+    // 池与页面顺序并行拉：两者互不依赖，串行会白等一个网络往返
+    let (all_res, manju_res, order) = tokio::join!(
+        fetch_all_pages(state, "/api/videos?is_original=1"),
+        fetch_all_pages(state, "/api/videos/category/ai-manju"),
+        official_original_order(sub),
+    );
+    let all = all_res?;
+    let manju = manju_res?;
+    let manju_ids: HashSet<i64> = manju
         .iter()
         .filter_map(|v| v.get("id").and_then(|i| i.as_i64()))
         .collect();
-    let list: Vec<Value> = all
+    let base_list: Vec<Value> = all
         .into_iter()
         .filter(|v| {
             let id = v.get("id").and_then(|i| i.as_i64()).unwrap_or(0);
             if sub == "manju" {
                 manju_ids.contains(&id)
-            } else {
+            } else if sub == "duanju" {
                 !manju_ids.contains(&id)
+            } else {
+                true
             }
         })
         .collect();
+    let list = apply_official_order(base_list, &order);
     let total = list.len();
     let size = size.max(1);
     let start = (page.saturating_sub(1) as usize) * size as usize;
@@ -694,8 +841,10 @@ pub async fn api_category(
                 .await
         }
     };
-    if spec.split_original && (sub == "duanju" || sub == "manju") {
-        return original_page(&state, &sub, page, size).await;
+    // 原创三档（全部/短剧/漫剧）都按官网页面顺序排，统一走本地池
+    if spec.split_original {
+        let key = if sub.is_empty() { "all" } else { sub.as_str() };
+        return original_page(&state, key, page, size).await;
     }
     let extra = if spec.sub_sort {
         match sub.as_str() {
