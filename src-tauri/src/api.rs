@@ -976,7 +976,6 @@ pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Val
         .await
 }
 
-/// 拉全量列表（原创池只有 300 多条，size=200 时最多 2 页）。
 /// 按 id 去重吸收：首次出现决定位置，重复的用新值覆盖（与 Web 端 `fetchAllPages` 的 Map 语义一致）。
 fn absorb_items(list: &[Value], ids: &mut Vec<i64>, by_id: &mut HashMap<i64, Value>) {
     for v in list {
@@ -991,6 +990,8 @@ fn absorb_items(list: &[Value], ids: &mut Vec<i64>, by_id: &mut HashMap<i64, Val
     }
 }
 
+/// 拉全量列表（原创池 317 条，网关固定单页 100 条 = 4 页；上限 20 页）。
+/// 第 1 页确定 total/per/pages，其余按 5 页一批并发，按页号顺序合并 —— 与 Web 端 `fetchAllPages` 一致。
 async fn fetch_all_pages(state: &Api, path: &str) -> Result<Vec<Value>, String> {
     let joiner = if path.contains('?') { "&" } else { "?" };
     let first = state
@@ -1023,28 +1024,38 @@ async fn fetch_all_pages(state: &Api, path: &str) -> Result<Vec<Value>, String> 
         .and_then(|t| t.as_u64())
         .unwrap_or(200)
         .max(1);
-    let pages = first
-        .get("pagination")
-        .and_then(|p| p.get("pages"))
-        .and_then(|p| p.as_u64())
-        .filter(|n| *n > 0)
-        .unwrap_or_else(|| if total > 0 { (total + per - 1) / per } else { 1 })
-        .min(20);
+    let total = if total == 0 { ids.len() as u64 } else { total };
+    // 与 Web 端 `fetchAllPages` 同款：ceil(total / per)，上限 20 页
+    let pages = ((total + per - 1) / per).max(1).min(20);
 
-    for page in 2..=pages {
-        if let Ok(v) = state
-            .get(&format!("{path}{joiner}page={page}&size=200"))
-            .await
-        {
-            absorb_items(
-                v.get("items")
+    // 按 5 页一批并发（Web 端 BATCH=5）。串行 20 页在手机上要十几秒，
+    // 中途失败还会攒出残缺池子；handles 按页号入队、按页号 await，
+    // 合并顺序仍是页序，去重语义与 Web 端一致。
+    let origin = crate::net::base();
+    let token = state.session.token(&origin);
+    let mut next = 2u64;
+    while next <= pages {
+        let end = (next + 4).min(pages);
+        let mut handles = Vec::new();
+        for p in next..=end {
+            let origin = origin.clone();
+            let token = token.clone();
+            let page_path = format!("{path}{joiner}page={p}&size=200");
+            handles.push(tokio::spawn(async move {
+                edge(&origin, "GET", &page_path, None, token.as_deref()).await
+            }));
+        }
+        for handle in handles {
+            if let Ok(Ok(v)) = handle.await {
+                let list = v
+                    .get("items")
                     .and_then(|i| i.as_array())
                     .map(|a| a.as_slice())
-                    .unwrap_or(&[]),
-                &mut ids,
-                &mut by_id,
-            );
+                    .unwrap_or(&[]);
+                absorb_items(list, &mut ids, &mut by_id);
+            }
         }
+        next = end + 1;
     }
     Ok(ids.into_iter().filter_map(|id| by_id.remove(&id)).collect())
 }
@@ -1505,32 +1516,37 @@ async fn channel_pool_ensure(state: &Api, cate: &str, ids: &[i64]) -> Result<ChP
         }
         let from = entry.loaded + 1;
         let batch = (entry.pages - entry.loaded).min(3);
-        let mut ok = 0usize;
+        // 3 页并发（Web 端 Promise.all 同款）：串行补页在手机上翻一页要多等好几秒
+        let origin = crate::net::base();
+        let token = state.session.token(&origin);
+        let mut handles = Vec::new();
         for i in 0..batch {
-            match state
-                .get(&format!("{path}{joiner}page={}&size=100", from + i))
-                .await
-            {
-                Ok(v) => {
-                    let list = v
-                        .get("items")
-                        .and_then(|x| x.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    if list.is_empty() {
-                        break;
+            let origin = origin.clone();
+            let token = token.clone();
+            let page_path = format!("{path}{joiner}page={}&size=100", from + i);
+            handles.push(tokio::spawn(async move {
+                edge(&origin, "GET", &page_path, None, token.as_deref()).await
+            }));
+        }
+        let mut ok = 0usize;
+        for handle in handles {
+            // 按页号 await，合并顺序仍是页序；某页失败就停在这个页号，下次再试
+            let list = match handle.await {
+                Ok(Ok(v)) => v
+                    .get("items")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
+                _ => break,
+            };
+            for it in list {
+                if let Some(id) = it.get("id").and_then(|x| x.as_i64()) {
+                    if have.insert(id) {
+                        entry.items.push(it);
                     }
-                    for it in list {
-                        if let Some(id) = it.get("id").and_then(|x| x.as_i64()) {
-                            if have.insert(id) {
-                                entry.items.push(it);
-                            }
-                        }
-                    }
-                    ok += 1;
                 }
-                Err(_) => break,
             }
+            ok += 1;
         }
         entry.loaded = (from + ok).saturating_sub(1);
         entry.at = Instant::now();
@@ -1574,6 +1590,41 @@ async fn channel_page(
     }))
 }
 
+/// 原创总池缓存（is_original 全量 + ai-manju 集合）。Web 端有同名缓存 `ORIG_TTL = 5min`；
+/// 不缓存时每次进原创页都要把 2×(最多 20) 页接口重拉一遍 —— 慢，而且池内容会随官网
+/// 上新/分页偏移变化，同一页两次打开顺序就不一样。
+const ORIG_TTL: Duration = Duration::from_secs(5 * 60);
+static ORIG_POOL: Lazy<Mutex<HashMap<String, (Instant, Vec<Value>, HashSet<i64>)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+async fn original_pool_data(state: &Api) -> Result<(Vec<Value>, HashSet<i64>), String> {
+    let key = crate::net::base();
+    if let Ok(guard) = ORIG_POOL.lock() {
+        if let Some((at, all, manju)) = guard.get(&key) {
+            if at.elapsed() < ORIG_TTL {
+                return Ok((all.clone(), manju.clone()));
+            }
+        }
+    }
+    let (all, manju) = tokio::join!(
+        fetch_all_pages(state, "/api/videos?is_original=1"),
+        fetch_all_pages(state, "/api/videos/category/ai-manju"),
+    );
+    let all = all?;
+    let manju = manju?;
+    let manju_ids: HashSet<i64> = manju
+        .iter()
+        .filter_map(|v| v.get("id").and_then(|i| i.as_i64()))
+        .collect();
+    // 空池不缓存（Web 端 `origPool.all.length` 判空同款），否则一次空结果会钉住 5 分钟
+    if !all.is_empty() {
+        if let Ok(mut guard) = ORIG_POOL.lock() {
+            guard.insert(key, (Instant::now(), all.clone(), manju_ids.clone()));
+        }
+    }
+    Ok((all, manju_ids))
+}
+
 /// 原创列表：先用 is_original + ai-manju 集合切出总池（与官网页面命中率 100%），
 /// 再按官网 SSR 的展示顺序重排 —— 官网首屏是运营编排，只有页面本身能给出这个顺序。
 async fn original_page(
@@ -1583,17 +1634,8 @@ async fn original_page(
     size: u32,
 ) -> Result<Value, String> {
     // 池与页面顺序并行拉：两者互不依赖，串行会白等一个网络往返
-    let (all_res, manju_res, order) = tokio::join!(
-        fetch_all_pages(state, "/api/videos?is_original=1"),
-        fetch_all_pages(state, "/api/videos/category/ai-manju"),
-        official_original_order(sub),
-    );
-    let all = all_res?;
-    let manju = manju_res?;
-    let manju_ids: HashSet<i64> = manju
-        .iter()
-        .filter_map(|v| v.get("id").and_then(|i| i.as_i64()))
-        .collect();
+    let (pool, order) = tokio::join!(original_pool_data(state), official_original_order(sub));
+    let (all, manju_ids) = pool?;
     let base_list: Vec<Value> = all
         .into_iter()
         .filter(|v| {
