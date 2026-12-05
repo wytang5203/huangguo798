@@ -1086,6 +1086,401 @@ fn apply_official_order(list: Vec<Value>, ids: &[i64]) -> Vec<Value> {
     head.into_iter().map(|(_, v)| v).chain(tail).collect()
 }
 
+/* ───────────────── 官网频道页（新剧 / 短剧 / 漫剧）的展示顺序 ───────────────── */
+
+/// 官网这三档的 SSR 顺序与接口 `sort=new` / 默认 / `sort=random` 都对不上（首屏是运营编排），
+/// 只有页面本身是准确来源 —— 与 Web 端 `officialChannelOrder` 同一套规则。
+const CH_ORDER_TTL: Duration = Duration::from_secs(10 * 60);
+/// 最多补到第 80 页（官网 hot 51 / latest 46 / 新剧 68 页，够用且防结构变化时无限翻）
+const CH_ORDER_MAX_PAGES: usize = 80;
+const CH_POOL_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone)]
+struct ChOrderEntry {
+    at: Instant,
+    ids: Vec<i64>,
+    loaded: usize,
+    pages: usize,
+}
+
+static CH_ORDER: Lazy<Mutex<HashMap<String, ChOrderEntry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Clone)]
+struct ChPoolEntry {
+    at: Instant,
+    items: Vec<Value>,
+    total: usize,
+    pages: usize,
+    loaded: usize,
+}
+
+static CH_POOL: Lazy<Mutex<HashMap<String, ChPoolEntry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 前端子分类 → 官网面板名：最近更新 = latest、当前热播 = hot、精选推荐 = random
+fn sub_panel(sub: &str) -> &'static str {
+    match sub {
+        "new" => "latest",
+        "random" => "random",
+        _ => "hot",
+    }
+}
+
+fn channel_page_url(cate: &str, sub: &str, n: usize) -> String {
+    if cate == "new" {
+        return if n == 1 {
+            "/newest".to_string()
+        } else {
+            format!("/newest/{n}/")
+        };
+    }
+    match sub_panel(sub) {
+        "random" => {
+            if n == 1 {
+                format!("/{cate}/random/")
+            } else {
+                format!("/{cate}/random/{n}/")
+            }
+        }
+        "hot" => {
+            if n == 1 {
+                format!("/{cate}/")
+            } else {
+                format!("/{cate}/hot/{n}/")
+            }
+        }
+        _ => {
+            if n == 1 {
+                format!("/{cate}/")
+            } else {
+                format!("/{cate}/{n}/")
+            }
+        }
+    }
+}
+
+fn collect_track_ids(seg: &str) -> Vec<i64> {
+    const MARK: &str = "data-track-item-id=\"";
+    let mut ids: Vec<i64> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(i) = seg[cursor..].find(MARK) {
+        let from = cursor + i + MARK.len();
+        let close = match seg[from..].find('"') {
+            Some(c) => from + c,
+            None => break,
+        };
+        if let Ok(id) = seg[from..close].parse::<i64>() {
+            ids.push(id);
+        }
+        cursor = close;
+    }
+    ids
+}
+
+/// 解析指定面板：从该 grid 到下一个 grid 或分页器为止（容器外的推荐块不会被算进来）
+fn parse_panel(html: &str, panel: &str) -> (Vec<i64>, usize) {
+    let marker = format!("data-channel-panel=\"{panel}\" data-panel-total=\"");
+    let start = match html.find(&marker) {
+        Some(s) => s,
+        None => return (Vec::new(), 0),
+    };
+    let tfrom = start + marker.len();
+    let total = html[tfrom..]
+        .find('"')
+        .and_then(|c| html[tfrom..tfrom + c].parse::<usize>().ok())
+        .unwrap_or(0);
+    let next_grid = html[start + 10..]
+        .find("<div class=\"hg-card-grid")
+        .map(|i| start + 10 + i);
+    let pager = html[start..].find("hg-channel-pager").map(|i| start + i);
+    let end = match (next_grid, pager) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => html.len(),
+    };
+    (collect_track_ids(&html[start..end]), total)
+}
+
+/// 官网 `/newest`（新剧）是单档整页列表，没有 `data-channel-panel`，页数看分页器
+fn parse_single_grid(html: &str) -> (Vec<i64>, usize) {
+    let start = match html.find("<div class=\"hg-card-grid") {
+        Some(s) => s,
+        None => return (Vec::new(), 1),
+    };
+    let pager = html[start..]
+        .find("hg-channel-pager")
+        .map(|i| start + i)
+        .unwrap_or(html.len());
+    let ids = collect_track_ids(&html[start..pager]);
+    let pages = html
+        .find("data-hg-pager-jump")
+        .and_then(|i| {
+            let seg = &html[i..];
+            let p = seg.find("data-pages=\"")?;
+            let from = p + "data-pages=\"".len();
+            let close = from + seg[from..].find('"')?;
+            seg[from..close].parse::<usize>().ok()
+        })
+        .unwrap_or(1);
+    (ids, pages)
+}
+
+async fn fetch_channel_order_page(cate: &str, sub: &str, n: usize) -> Result<(Vec<i64>, usize), String> {
+    let url = format!("{}{}", crate::net::base(), channel_page_url(cate, sub, n));
+    let resp = crate::net::get(&url, Duration::from_secs(20), Some("text/html"), None).await?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let html = resp.text().await.map_err(|e| crate::net::err_text(&e))?;
+    if cate == "new" {
+        let (ids, pages) = parse_single_grid(&html);
+        return Ok((ids, pages.clamp(1, CH_ORDER_MAX_PAGES)));
+    }
+    let (ids, total) = parse_panel(&html, sub_panel(sub));
+    let per = if ids.is_empty() { 39 } else { ids.len() };
+    let pages = ((total.max(per) + per - 1) / per).clamp(1, CH_ORDER_MAX_PAGES);
+    Ok((ids, pages))
+}
+
+/// 官网短剧 / 漫剧 / 新剧的展示顺序，**按需向后补页**（一次最多补 3 页）。
+async fn official_channel_order(cate: &str, sub: &str, need: usize) -> Vec<i64> {
+    let panel_key = if cate == "new" {
+        "newest".to_string()
+    } else {
+        sub_panel(sub).to_string()
+    };
+    let key = format!("{}|{cate}|{panel_key}", crate::net::base());
+
+    let cached = CH_ORDER.lock().ok().and_then(|g| g.get(&key).cloned());
+    let mut entry = match cached {
+        Some(e) if e.at.elapsed() < CH_ORDER_TTL => e,
+        _ => {
+            let (ids, pages) = match fetch_channel_order_page(cate, sub, 1).await {
+                Ok(v) => v,
+                Err(_) => return Vec::new(),
+            };
+            ChOrderEntry {
+                at: Instant::now(),
+                ids,
+                loaded: 1,
+                pages: pages.max(1),
+            }
+        }
+    };
+
+    while entry.loaded < entry.pages && entry.ids.len() < need {
+        let from = entry.loaded + 1;
+        let batch = (entry.pages - entry.loaded).min(3);
+        let f2 = async {
+            if batch > 1 {
+                fetch_channel_order_page(cate, sub, from + 1).await
+            } else {
+                Err(String::new())
+            }
+        };
+        let f3 = async {
+            if batch > 2 {
+                fetch_channel_order_page(cate, sub, from + 2).await
+            } else {
+                Err(String::new())
+            }
+        };
+        let (r1, r2, r3) = tokio::join!(fetch_channel_order_page(cate, sub, from), f2, f3);
+        let mut seen: HashSet<i64> = entry.ids.iter().copied().collect();
+        let mut ok = 0usize;
+        for r in [r1, r2, r3] {
+            match r {
+                Ok((ids, _)) if !ids.is_empty() => {
+                    for id in ids {
+                        if seen.insert(id) {
+                            entry.ids.push(id);
+                        }
+                    }
+                    ok += 1;
+                }
+                // 并发返回不代表页序：中途某页失败就停在这个页号，下次再试
+                _ => break,
+            }
+        }
+        entry.loaded = (from + ok).saturating_sub(1);
+        entry.at = Instant::now();
+        if ok == 0 {
+            break;
+        }
+    }
+    if let Ok(mut g) = CH_ORDER.lock() {
+        g.insert(key, entry.clone());
+    }
+    entry.ids
+}
+
+/// 频道 → 接口池路径（new 是全站 sort=new，不是分类路由）
+fn channel_pool_path(cate: &str) -> String {
+    match cate {
+        "new" => "/api/videos?sort=new".to_string(),
+        other => format!("/api/videos/category/{other}"),
+    }
+}
+
+/// 短剧 / 漫剧 / 新剧的接口池（顺序无用，只用来补详情字段）。
+/// 网关固定单页 100 条，首屏只等前 2 页，之后按需继续补。
+async fn channel_pool_data(state: &Api, cate: &str) -> Result<ChPoolEntry, String> {
+    let key = format!("{}|{cate}", crate::net::base());
+    if let Some(e) = CH_POOL.lock().ok().and_then(|g| g.get(&key).cloned()) {
+        if e.at.elapsed() < CH_POOL_TTL {
+            return Ok(e);
+        }
+    }
+    let path = channel_pool_path(cate);
+    let joiner = if path.contains('?') { "&" } else { "?" };
+    let (first, second) = tokio::join!(
+        state.get(&format!("{path}{joiner}page=1&size=100")),
+        state.get(&format!("{path}{joiner}page=2&size=100")),
+    );
+    let first = first?;
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    for it in first
+        .get("items")
+        .and_then(|i| i.as_array())
+        .cloned()
+        .unwrap_or_default()
+    {
+        if let Some(id) = it.get("id").and_then(|i| i.as_i64()) {
+            if seen.insert(id) {
+                items.push(it);
+            }
+        }
+    }
+    let mut loaded = 1usize;
+    if let Ok(second) = second {
+        let list = second
+            .get("items")
+            .and_then(|i| i.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !list.is_empty() {
+            loaded = 2;
+        }
+        for it in list {
+            if let Some(id) = it.get("id").and_then(|i| i.as_i64()) {
+                if seen.insert(id) {
+                    items.push(it);
+                }
+            }
+        }
+    }
+    let total = first
+        .get("pagination")
+        .and_then(|p| p.get("total"))
+        .and_then(|t| t.as_u64())
+        .unwrap_or(items.len() as u64) as usize;
+    let per = first
+        .get("pagination")
+        .and_then(|p| p.get("size"))
+        .and_then(|t| t.as_u64())
+        .unwrap_or(100) as usize;
+    let pages = ((total.max(per) + per - 1) / per).clamp(1, 20);
+    let entry = ChPoolEntry {
+        at: Instant::now(),
+        items,
+        total,
+        pages,
+        loaded,
+    };
+    if let Ok(mut g) = CH_POOL.lock() {
+        g.insert(key, entry.clone());
+    }
+    Ok(entry)
+}
+
+/// 池里补到「官网前 need 条都有详情」为止，避免一进频道就把 20 页全拉一遍。
+async fn channel_pool_ensure(state: &Api, cate: &str, ids: &[i64]) -> Result<ChPoolEntry, String> {
+    let mut entry = channel_pool_data(state, cate).await?;
+    let key = format!("{}|{cate}", crate::net::base());
+    let path = channel_pool_path(cate);
+    let joiner = if path.contains('?') { "&" } else { "?" };
+    let mut have: HashSet<i64> = entry
+        .items
+        .iter()
+        .filter_map(|v| v.get("id").and_then(|i| i.as_i64()))
+        .collect();
+    while entry.loaded < entry.pages {
+        if !ids.iter().any(|id| !have.contains(id)) {
+            break;
+        }
+        let from = entry.loaded + 1;
+        let batch = (entry.pages - entry.loaded).min(3);
+        let mut ok = 0usize;
+        for i in 0..batch {
+            match state
+                .get(&format!("{path}{joiner}page={}&size=100", from + i))
+                .await
+            {
+                Ok(v) => {
+                    let list = v
+                        .get("items")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if list.is_empty() {
+                        break;
+                    }
+                    for it in list {
+                        if let Some(id) = it.get("id").and_then(|x| x.as_i64()) {
+                            if have.insert(id) {
+                                entry.items.push(it);
+                            }
+                        }
+                    }
+                    ok += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        entry.loaded = (from + ok).saturating_sub(1);
+        entry.at = Instant::now();
+        if ok == 0 {
+            break;
+        }
+    }
+    if let Ok(mut g) = CH_POOL.lock() {
+        g.insert(key, entry.clone());
+    }
+    Ok(entry)
+}
+
+/// 短剧 / 漫剧 / 新剧列表：接口拿详情池，官网页面拿顺序（与 Web 端 `channelPage` 一致）。
+async fn channel_page(
+    state: &Api,
+    cate: &str,
+    sub: &str,
+    page: u32,
+    size: u32,
+) -> Result<Value, String> {
+    let size = size.max(1);
+    let page = page.max(1);
+    let need = page as usize * size as usize;
+    let order = official_channel_order(cate, sub, need).await;
+    // 官网顺序抓不到（改版/断网）就让上层回退到接口排序，别用池的默认序硬凑
+    if order.is_empty() {
+        return Err("官网顺序不可用".to_string());
+    }
+    let head: Vec<i64> = order.iter().take(need).copied().collect();
+    let pool = channel_pool_ensure(state, cate, &head).await?;
+    let list = apply_official_order(pool.items.clone(), &order);
+    // total 用接口总数：池还在按需补页时也不会让前端分页条忽大忽小
+    let total = list.len().max(pool.total);
+    let start = (page as usize - 1) * size as usize;
+    let items: Vec<Value> = list.into_iter().skip(start).take(size as usize).collect();
+    let pages = ((total as f64) / (size as f64)).ceil().max(1.0) as u64;
+    Ok(json!({
+        "items": items,
+        "pagination": { "page": page, "size": size, "total": total, "pages": pages }
+    }))
+}
+
 /// 原创列表：先用 is_original + ai-manju 集合切出总池（与官网页面命中率 100%），
 /// 再按官网 SSR 的展示顺序重排 —— 官网首屏是运营编排，只有页面本身能给出这个顺序。
 async fn original_page(
@@ -1140,6 +1535,8 @@ struct CategoryRoute {
     split_original: bool,
     /// 子分类是否映射成排序参数（最近更新 = sort=new，精选推荐 = sort=random）
     sub_sort: bool,
+    /// 顺序是否以官网页面的 SSR 为准（新剧 / 短剧 / 漫剧：接口排序与官网展示序对不上）
+    channel_pool: bool,
 }
 
 fn category_route(cate: &str) -> Option<CategoryRoute> {
@@ -1149,28 +1546,33 @@ fn category_route(cate: &str) -> Option<CategoryRoute> {
             path: "/api/videos?is_original=1",
             split_original: true,
             sub_sort: false,
+            channel_pool: false,
         },
-        // 官网 /newest 独立页：全站按上架时间倒序（官方排序路由 new）
+        // 官网 /newest 独立页：单档整页列表，顺序也来自页面本身
         "new" => CategoryRoute {
             path: "/api/videos?sort=new",
             split_original: false,
             sub_sort: false,
+            channel_pool: true,
         },
         "ai-duanju" => CategoryRoute {
             path: "/api/videos/category/ai-duanju",
             split_original: false,
             sub_sort: true,
+            channel_pool: true,
         },
         "ai-manju" => CategoryRoute {
             path: "/api/videos/category/ai-manju",
             split_original: false,
             sub_sort: true,
+            channel_pool: true,
         },
         // 官网老版「长视频」频道：独立列表接口，结构同 items + pagination
         "long" => CategoryRoute {
             path: "/api/videos/long",
             split_original: false,
             sub_sort: false,
+            channel_pool: false,
         },
         _ => return None,
     };
@@ -1199,6 +1601,18 @@ pub async fn api_category(
     if spec.split_original {
         let key = if sub.is_empty() { "all" } else { sub.as_str() };
         return original_page(&state, key, page, size).await;
+    }
+    // 短剧/漫剧三档 + 新剧：顺序只能从官网页面抓（与 Web 端一致）
+    if spec.channel_pool {
+        let key = if sub.is_empty() {
+            if cate == "new" { "new" } else { "hot" }
+        } else {
+            sub.as_str()
+        };
+        if let Ok(v) = channel_page(&state, &cate, key, page, size).await {
+            return Ok(v);
+        }
+        // 官网改版 / 网络失败：退回接口排序，至少保证有内容
     }
     let extra = if spec.sub_sort {
         match sub.as_str() {
