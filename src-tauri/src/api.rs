@@ -1333,10 +1333,10 @@ async fn channel_pool_data(state: &Api, cate: &str) -> Result<ChPoolEntry, Strin
     }
     let path = channel_pool_path(cate);
     let joiner = if path.contains('?') { "&" } else { "?" };
-    let (first, second) = tokio::join!(
-        state.get(&format!("{path}{joiner}page=1&size=100")),
-        state.get(&format!("{path}{joiner}page=2&size=100")),
-    );
+    // 先把 URL 落到具名变量：join! 里对 &format!(..) 临时值的借用活不过语句
+    let url1 = format!("{path}{joiner}page=1&size=100");
+    let url2 = format!("{path}{joiner}page=2&size=100");
+    let (first, second) = tokio::join!(state.get(&url1), state.get(&url2));
     let first = first?;
 
     let mut items: Vec<Value> = Vec::new();
