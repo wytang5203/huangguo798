@@ -134,6 +134,39 @@ Gradle 的下载源已改为腾讯云镜像（`src-tauri\gen\android\gradle\wrap
 "请求失败"/"超时"/HTTP 4xx-5xx）即判线路问题，用于首页失败自愈兜底（`Home.tsx` 首次加载
 失败且 `isLineError` → 自动 `lineRefresh` 换线重试一次）。
 
+## 两条硬规则（改这个仓库前先读，别再推理一遍）
+
+### 1. `hgai10.com` 是「最新地址入口」导航页，不是内容站
+
+- 作用：用 `data-route-share-host` 列出现时在线的线路 host（例 `11782.qxeylvrkf.cc`），
+  由 `extract_nav_hosts()` 解析，`NAV_PAGES` 首选（国内免代理）。
+- **判断它是否可用只看能否解析出线路 host**；不要数 `hg-drama-card` 卡片、不要请求它的 `/api/*`
+  —— 它不是内容站，0 卡片 / 404 都正常。
+- 默认线路（`DEFAULT_BASE` / `FIXED`）是四端既定设计，不要擅自判定"默认域名已废"或建议更换。
+- 内容数据（`/`、`/newest`、`/ai-duanju/`、`/ranks/hot/`、`/api/*`）都在**线路域名**上，不在导航页上。
+
+### 2. `server/src/commands.mjs` 与 `src-tauri/src/api.rs` 必须逐条一致
+
+同一个后端有两份实现：Web = `server/src/commands.mjs`；Windows/macOS/Android/iOS = `src-tauri/src/api.rs`
+（含 `lines.rs` / `net.rs`）。改任一端必须同步另一端，逐项核对：
+
+1. 命令清单（`generate_handler!` / `handlers` 一一对应，不多不少）
+2. 参数默认值（如 `page/size/ep` 的 `|| 1`、`size || 20`）
+3. URL / 查询串 / 请求头 / UA / 超时
+4. 解析与后处理函数（`officialHome`、`parseHomeCards`、`fixCovers`、`officialChannelOrder`、
+   `channelPage`、`originalPage`、`parseRankPage`、`normalizePlayInfo` …）
+5. 缓存 TTL、回退顺序、重试次数（例：抓官网页面 Web 端 2 次尝试 → Rust 端也必须 2 次）
+6. 线路：`lines.mjs` 与 `lines.rs` 的 `FIXED` / `NAV_PAGES` / 探测判据 / 预算必须相同
+
+核对命令：
+
+```powershell
+Select-String -Path .\server\src\commands.mjs -Pattern '^(export )?(async )?function \w+'
+Select-String -Path .\src-tauri\src\api.rs    -Pattern 'pub async fn api_|^(async )?fn \w+'
+```
+
+改完手动触发 `.github/workflows/mobile.yml` 出包，三端 job 全绿再从 Artifacts 下载。
+
 ## 最新网址经常失效 → 一键「获取最新网址」自愈
 
 背景：最新线路经常失效，用户每次都要手动"获取最新网址"。加了一条自愈链：
