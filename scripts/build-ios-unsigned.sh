@@ -94,7 +94,7 @@ rm -f "$IPA"
 (cd "$PACKAGE_DIR" && zip -qr "$IPA" Payload)
 unzip -tq "$IPA"
 
-ASSET_HITS=$(unzip -l "$IPA" | grep -c 'assets/index\.html' || true)
+ASSET_HITS=$(unzip -l "$IPA" | grep -ac 'assets/index\.html' || true)
 if [[ "${ASSET_HITS:-0}" -eq 0 ]]; then
   echo 'ERROR: IPA 里没有前端资源，拒绝上传空壳包' >&2
   unzip -l "$IPA" | head -n 30 >&2

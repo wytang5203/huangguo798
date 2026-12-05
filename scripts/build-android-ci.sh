@@ -73,7 +73,7 @@ APK="$(find src-tauri/gen/android/app/build/outputs/apk/arm64 -name '*.apk' | he
 test -n "$APK"
 
 # 交付前硬校验：空壳包一律不许上传（这条以前没人检查，坏包直接发给用户）
-if ! unzip -l "$APK" | grep -q 'assets/index.html'; then
+if ! unzip -l "$APK" | grep -aq 'assets/index.html'; then
   echo 'ERROR: APK 里没有前端资源（assets/index.html 缺失），拒绝上传空壳包' >&2
   unzip -l "$APK" | head -n 20 >&2
   exit 1
