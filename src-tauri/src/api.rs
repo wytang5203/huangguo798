@@ -784,23 +784,64 @@ fn fix_covers(items: &mut [Value], origin: &str) {
     }
 }
 
-/// 抓 HTML 页面：与 Web 端一致做**两次尝试**（第二次前等 300ms）。
-/// 手机直连官网偶发超时，单次失败就回退成接口序，表现成「和 Web 版内容不一样」。
+/// 从完整 URL 取出 path（含查询串），换线路重抓时复用。
+fn url_path(url: &str) -> Option<String> {
+    let i = url.find("://")? + 3;
+    let rest = &url[i..];
+    let p = rest.find('/')?;
+    Some(rest[p..].to_string())
+}
+
+async fn fetch_once(url: &str) -> Result<String, String> {
+    let resp = crate::net::get(url, Duration::from_secs(20), Some("text/html"), None).await?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.text().await.map_err(|e| crate::net::err_text(&e))
+}
+
+/// 当前线路抓不到页面时，换镜像线路重抓。
+/// 各线路的 SSR 页面内容一致（榜单 / 原创首屏顺序实测相同），
+/// 手机网络对单条线路失败很常见，换一条就能拿到与 Web 端相同的顺序。
+async fn fallback_hosts() -> Vec<String> {
+    let Ok(v) = crate::lines::mirrors().await else {
+        return Vec::new();
+    };
+    let cur = crate::net::base();
+    let mut out: Vec<String> = Vec::new();
+    if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
+        for it in items {
+            let url = it.get("url").and_then(|u| u.as_str()).unwrap_or("");
+            if url.is_empty() || url.trim_end_matches('/') == cur.trim_end_matches('/') {
+                continue;
+            }
+            out.push(url.trim_end_matches('/').to_string());
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 抓 HTML 页面：与 Web 端一致做**两次尝试**（第二次前等 300ms），
+/// 仍失败再换镜像线路各试一次 —— 否则回退成接口序，就表现成「和 Web 版顺序不一样」。
 async fn fetch_html(url: &str) -> Result<String, String> {
     let mut last = String::from("页面抓取失败");
     for attempt in 0..2 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        match crate::net::get(url, Duration::from_secs(20), Some("text/html"), None).await {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    last = format!("HTTP {}", resp.status());
-                    continue;
-                }
-                return resp.text().await.map_err(|e| crate::net::err_text(&e));
-            }
+        match fetch_once(url).await {
+            Ok(html) => return Ok(html),
             Err(e) => last = e,
+        }
+    }
+    if let Some(path) = url_path(url) {
+        for host in fallback_hosts().await {
+            if let Ok(html) = fetch_once(&format!("{host}{path}")).await {
+                return Ok(html);
+            }
         }
     }
     Err(last)
@@ -936,33 +977,76 @@ pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Val
 }
 
 /// 拉全量列表（原创池只有 300 多条，size=200 时最多 2 页）。
+/// 按 id 去重吸收：首次出现决定位置，重复的用新值覆盖（与 Web 端 `fetchAllPages` 的 Map 语义一致）。
+fn absorb_items(list: &[Value], ids: &mut Vec<i64>, by_id: &mut HashMap<i64, Value>) {
+    for v in list {
+        let id = v.get("id").and_then(|i| i.as_i64()).unwrap_or(0);
+        if id == 0 {
+            continue;
+        }
+        if !by_id.contains_key(&id) {
+            ids.push(id);
+        }
+        by_id.insert(id, v.clone());
+    }
+}
+
 async fn fetch_all_pages(state: &Api, path: &str) -> Result<Vec<Value>, String> {
     let joiner = if path.contains('?') { "&" } else { "?" };
     let first = state
         .get(&format!("{path}{joiner}page=1&size=200"))
         .await?;
-    let mut out: Vec<Value> = first
-        .get("items")
-        .and_then(|i| i.as_array())
-        .cloned()
-        .unwrap_or_default();
+    // 官网每天上新，分页会整体偏移 → 相邻页必然出现重复条目。
+    // 不去重会导致池里同一部剧出现两次、total 虚高、后续翻页错位，
+    // 表现就是「原创列表顺序和 Web 端对不上」。Web 端用 Map 按 id 去重。
+    let mut ids: Vec<i64> = Vec::new();
+    let mut by_id: HashMap<i64, Value> = HashMap::new();
+    absorb_items(
+        first
+            .get("items")
+            .and_then(|i| i.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]),
+        &mut ids,
+        &mut by_id,
+    );
+
+    let total = first
+        .get("pagination")
+        .and_then(|p| p.get("total"))
+        .and_then(|t| t.as_u64())
+        .unwrap_or(0);
+    // 加密网关固定单页 100 条（传 200 也只回 100），页数必须按它回传的 size 算
+    let per = first
+        .get("pagination")
+        .and_then(|p| p.get("size"))
+        .and_then(|t| t.as_u64())
+        .unwrap_or(200)
+        .max(1);
     let pages = first
         .get("pagination")
         .and_then(|p| p.get("pages"))
         .and_then(|p| p.as_u64())
-        .unwrap_or(1)
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| if total > 0 { (total + per - 1) / per } else { 1 })
         .min(20);
+
     for page in 2..=pages {
         if let Ok(v) = state
             .get(&format!("{path}{joiner}page={page}&size=200"))
             .await
         {
-            if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
-                out.extend(items.iter().cloned());
-            }
+            absorb_items(
+                v.get("items")
+                    .and_then(|i| i.as_array())
+                    .map(|a| a.as_slice())
+                    .unwrap_or(&[]),
+                &mut ids,
+                &mut by_id,
+            );
         }
     }
-    Ok(out)
+    Ok(ids.into_iter().filter_map(|id| by_id.remove(&id)).collect())
 }
 
 /* ───────────────── 官网原创页的展示顺序 ───────────────── */
@@ -1080,7 +1164,12 @@ fn apply_official_order(list: Vec<Value>, ids: &[i64]) -> Vec<Value> {
     if ids.is_empty() {
         return list;
     }
-    let pos: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    // 同一 id 在页面里出现多次时取**首次**位置（Web 端 `if (!pos.has(id))` 同款），
+    // 用 collect 的话后者覆盖前者，排序会和 Web 端错开
+    let mut pos: HashMap<i64, usize> = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        pos.entry(*id).or_insert(i);
+    }
     let mut head: Vec<(usize, Value)> = Vec::new();
     let mut tail: Vec<Value> = Vec::new();
     for v in list {

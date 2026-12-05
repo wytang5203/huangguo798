@@ -387,13 +387,12 @@ async function officialHome(ctx) {
   const hit = homeCache.get(key);
   if (hit && Date.now() - hit.at < HOME_TTL) return hit;
 
-  const [pageRes, videos, latest] = await Promise.all([
-    net.get(`${key}/`, 20_000, "text/html"),
+  const [pageHtml, videos, latest] = await Promise.all([
+    fetchPageHtml(`${key}/`),
     apiGet(ctx, "/api/videos?page=1&size=100").catch(() => null),
     apiGet(ctx, "/api/home/latest?page=1&size=100").catch(() => null),
   ]);
-  if (pageRes.status !== 200) throw new Error(`HTTP ${pageRes.status}`);
-  const cards = parseHomeCards(pageRes.body.toString("utf8"));
+  const cards = parseHomeCards(pageHtml);
   if (!cards.length) throw new Error("首页没有可解析的卡片");
 
   const pooled = [...(videos?.items || []), ...(latest?.items || [])];
@@ -519,10 +518,49 @@ function parseOrderPage(html) {
   return { ids, total };
 }
 
+/**
+ * 抓官网 SSR 页面：2 次尝试，仍失败就换镜像线路重抓。
+ * 各线路页面内容一致（榜单 / 原创首屏顺序实测相同），单条线路偶发失败时
+ * 换一条拿到的还是同一份顺序，才不会回退成接口序、跟官网对不上。
+ */
+async function fetchPageHtml(url, tries = 2) {
+  let last = "页面抓取失败";
+  for (let i = 0; i < tries; i += 1) {
+    if (i > 0) await new Promise((r) => setTimeout(r, 300));
+    try {
+      const res = await net.get(url, 20_000, "text/html");
+      if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+      return res.body.toString("utf8");
+    } catch (e) {
+      last = e.message;
+    }
+  }
+  try {
+    const u = new URL(url);
+    const path = u.pathname + u.search;
+    const cur = net.base().replace(/\/+$/, "");
+    const list = await lines.mirrors();
+    const hosts = (list.items || [])
+      .map((it) => String(it.url || "").replace(/\/+$/, ""))
+      .filter((h) => h && h !== cur)
+      .slice(0, 2);
+    for (const h of hosts) {
+      try {
+        const res = await net.get(h + path, 20_000, "text/html");
+        if (res.status !== 200) continue;
+        return res.body.toString("utf8");
+      } catch {
+        /* 试下一条 */
+      }
+    }
+  } catch {
+    /* mirrors 不可用时忽略 */
+  }
+  throw new Error(last);
+}
+
 async function fetchOrderPage(url) {
-  const res = await net.get(url, 20_000, "text/html");
-  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-  return parseOrderPage(res.body.toString("utf8"));
+  return parseOrderPage(await fetchPageHtml(url));
 }
 
 const origFill = new Map();
@@ -655,25 +693,14 @@ function channelOrderUrl(cate, sub, n) {
   return channelPageUrl(cate, sub, n);
 }
 
-/** 抓一页官网顺序；代理隧道偶发 ECONNRESET，重试一次再放弃 */
-async function fetchChannelOrderPage(cate, sub, n, tries = 2) {
-  const url = net.base() + channelOrderUrl(cate, sub, n);
-  for (let i = 0; i < tries; i += 1) {
-    try {
-      const res = await net.get(url, 20_000, "text/html");
-      if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-      const html = res.body.toString("utf8");
-      if (cate === "new") return parseSingleGrid(html);
-      const p = parsePanel(html, SUB_PANEL[sub] || "hot");
-      const per = p.ids.length || 39;
-      const pages = Math.ceil((p.total || per) / per);
-      return { ids: p.ids, pages: Math.min(Math.max(1, pages), CH_ORDER_MAX_PAGES) };
-    } catch (e) {
-      if (i === tries - 1) throw e;
-      await new Promise((r) => setTimeout(r, 300));
-    }
-  }
-  return { ids: [], pages: 1 };
+/** 抓一页官网顺序；代理隧道偶发 ECONNRESET，重试 + 换线路见 fetchPageHtml */
+async function fetchChannelOrderPage(cate, sub, n) {
+  const html = await fetchPageHtml(net.base() + channelOrderUrl(cate, sub, n));
+  if (cate === "new") return parseSingleGrid(html);
+  const p = parsePanel(html, SUB_PANEL[sub] || "hot");
+  const per = p.ids.length || 39;
+  const pages = Math.ceil((p.total || per) / per);
+  return { ids: p.ids, pages: Math.min(Math.max(1, pages), CH_ORDER_MAX_PAGES) };
 }
 
 /**
@@ -994,9 +1021,8 @@ export async function api_rank(args, ctx) {
   if (hit && Date.now() - hit.at < RANK_TTL) return hit.data;
 
   try {
-    const res = await net.get(`${net.base()}/ranks/${kind}/`, 20_000, "text/html");
-    if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-    const items = parseRankPage(res.body.toString("utf8"));
+    const html = await fetchPageHtml(`${net.base()}/ranks/${kind}/`);
+    const items = parseRankPage(html);
     if (!items.length) throw new Error("榜单页没有可解析的条目");
     const data = { type: kind, items };
     rankCache.set(key, { at: Date.now(), data });
