@@ -49,6 +49,18 @@ else
   echo "[sign] 警告：HG_DEBUG_KEYSTORE 未设置，将用 AGP 默认（签名不稳定）"
 fi
 
+# 2.5) 前端资源必须自己灌进去。
+#      `tauri android build` 收尾会把临时拷进 assets 的 dist 清掉，下面为了 strip .so
+#      又单独跑了一次 gradle —— 结果 APK 里只剩 assets/tauri.conf.json，
+#      装到手机上是个「空壳包」：点开没内容，用户只能装回旧包，于是怎么改都「不生效」。
+DIST="dist"
+ASSETS="src-tauri/gen/android/app/src/main/assets"
+test -f "$DIST/index.html"
+mkdir -p "$ASSETS"
+cp -R "$DIST"/. "$ASSETS"/
+test -f "$ASSETS/index.html"
+echo "[assets] $(find "$ASSETS" -type f | wc -l) files -> $ASSETS"
+
 # 3) 直接驱动 gradle：跳过 tauri 的 rustBuild（那步需要 dev server 的 addr 文件）
 rm -rf src-tauri/gen/android/app/build/outputs/apk
 (
@@ -59,6 +71,14 @@ rm -rf src-tauri/gen/android/app/build/outputs/apk
 
 APK="$(find src-tauri/gen/android/app/build/outputs/apk/arm64 -name '*.apk' | head -n1)"
 test -n "$APK"
+
+# 交付前硬校验：空壳包一律不许上传（这条以前没人检查，坏包直接发给用户）
+if ! unzip -l "$APK" | grep -q 'assets/index.html'; then
+  echo 'ERROR: APK 里没有前端资源（assets/index.html 缺失），拒绝上传空壳包' >&2
+  unzip -l "$APK" | head -n 20 >&2
+  exit 1
+fi
+echo "[verify] assets/index.html 已在包内"
 
 # 诊断：确认产物到底是用哪把 key 签的（用来和本地核对）
 APKSIGNER="$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/apksigner 2>/dev/null | head -n1)"

@@ -64,8 +64,24 @@ fi
 
 PACKAGE_DIR=$(mktemp -d)
 mkdir -p "$PACKAGE_DIR/Payload"
+
+# 前端资源必须自己灌进 .app：Xcode 里 tauri 的拷贝阶段在 release 下没把 dist 带进来，
+# 出来的 .app/assets 是空目录 —— 装上去就是个白壳子（和 Android 空壳包同一个坑）。
+DIST="$ROOT/dist"
+test -f "$DIST/index.html"
+mkdir -p "$APP/assets"
+cp -R "$DIST"/. "$APP/assets"/
+test -f "$APP/assets/index.html"
+echo "[assets] $(find "$APP/assets" -type f | wc -l) files -> $APP/assets"
+
 cp -R "$APP" "$PACKAGE_DIR/Payload/"
 IPA="$ROOT/artifacts/HGhub_${VERSION}_ios.ipa"
 (cd "$PACKAGE_DIR" && zip -qr "$IPA" Payload)
 unzip -tq "$IPA"
+
+if ! unzip -l "$IPA" | grep -q 'Payload/.*\.app/assets/index\.html'; then
+  echo 'ERROR: IPA 里没有前端资源，拒绝上传空壳包' >&2
+  exit 1
+fi
+echo '[verify] assets/index.html 已在 ipa 内'
 ls -lh "$IPA"
