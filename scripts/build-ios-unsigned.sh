@@ -94,8 +94,9 @@ rm -f "$IPA"
 (cd "$PACKAGE_DIR" && zip -qr "$IPA" Payload)
 unzip -tq "$IPA"
 
-ASSET_HITS=$(unzip -l "$IPA" | grep -ac 'assets/index\.html' || true)
-if [[ "${ASSET_HITS:-0}" -eq 0 ]]; then
+# 不要用 unzip -l 列表判断：包内中文路径是非 UTF-8 字节，
+# BSD grep 会当二进制处理、pipefail 下计数也拿不到，之前误判成空壳。
+if ! unzip -p "$IPA" 'Payload/*/assets/index.html' 2>/dev/null | head -c 200 | grep -aq '<html'; then
   echo 'ERROR: IPA 里没有前端资源，拒绝上传空壳包' >&2
   unzip -l "$IPA" | head -n 30 >&2
   exit 1
