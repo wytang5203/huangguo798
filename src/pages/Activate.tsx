@@ -1,12 +1,32 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "../transport";
 import { APP_VERSION, platformLabel } from "../api";
+
+type Lic = { activated: boolean; code: string; expires_at?: number; expired?: boolean };
+
+const fmtDay = (ms: number) =>
+  new Date(ms).toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
 
 /** 离线激活页：未激活时全屏挡住，输入 8 位激活码后放行。 */
 export default function Activate({ onDone }: { onDone: () => void }) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [hint, setHint] = useState("");
+
+  // 之前激活过但已到期：给「已过期」而不是「未激活」的说明
+  useEffect(() => {
+    let alive = true;
+    invoke<Lic>("license_status")
+      .then((s) => {
+        if (!alive) return;
+        if (s?.expired && s.expires_at) {
+          setHint(`上次激活已于 ${fmtDay(s.expires_at)} 到期，请输入新的激活码`);
+        }
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
 
   const submit = async () => {
     const v = code.trim();
@@ -14,7 +34,7 @@ export default function Activate({ onDone }: { onDone: () => void }) {
     setBusy(true);
     setErr("");
     try {
-      const res = await invoke<{ activated: boolean; code: string }>("license_activate", { code: v });
+      const res = await invoke<Lic>("license_activate", { code: v });
       if (res?.activated) onDone();
       else setErr("激活失败，请重试");
     } catch (e) {
@@ -38,6 +58,7 @@ export default function Activate({ onDone }: { onDone: () => void }) {
         <p className="text-[12px] text-mut mt-2 text-center leading-relaxed">
           首次使用请输入激活码<br />（8 位字母或数字，区分大小写无所谓）
         </p>
+        {hint && <div className="mt-3 text-[12px] text-mut text-center leading-relaxed">{hint}</div>}
 
         <input
           value={code}
@@ -60,7 +81,11 @@ export default function Activate({ onDone }: { onDone: () => void }) {
           {busy ? <span className="w-4 h-4 spinner" /> : "激活"}
         </button>
 
-        <div className="mt-6 text-[10.5px] text-dim text-center">
+        <div className="mt-5 text-[10.5px] text-dim text-center leading-relaxed">
+          月卡 / 年卡从首次激活起算，到期后请输入新的激活码<br />永久卡无到期时间
+        </div>
+
+        <div className="mt-4 text-[10.5px] text-dim text-center">
           黄果短剧 {APP_VERSION} · {platformLabel === "web" ? "Web" : platformLabel === "android" ? "Android" : platformLabel === "ios" ? "iOS" : platformLabel === "macos" ? "macOS" : platformLabel === "linux" ? "Linux" : "Windows"}
         </div>
       </div>

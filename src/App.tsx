@@ -287,10 +287,15 @@ export default function App() {
   const [lic, setLic] = useState<"checking" | "ok" | "need">("checking");
   useEffect(() => {
     let alive = true;
-    invoke<{ activated: boolean }>("license_status")
-      .then((s) => { if (alive) setLic(s?.activated ? "ok" : "need"); })
-      .catch(() => { if (alive) setLic("need"); });
-    return () => { alive = false; };
+    const check = () => {
+      invoke<{ activated: boolean }>("license_status")
+        .then((s) => { if (alive) setLic(s?.activated ? "ok" : "need"); })
+        .catch(() => { if (alive) setLic("need"); });
+    };
+    check();
+    // 限时卡可能在使用途中到期：半小时复查一次，过期就回到激活页
+    const timer = window.setInterval(check, 30 * 60 * 1000);
+    return () => { alive = false; window.clearInterval(timer); };
   }, []);
 
   if (lic === "checking") {
