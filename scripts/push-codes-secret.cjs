@@ -8,11 +8,12 @@
  * 码表大时会自动 gzip 压缩（GitHub 单个 secret 加密后上限 48KB），
  * 仓库里的 mobile.yml 会识别 gzip 并解压，两种格式都兼容。
  *
- * 依赖 tweetnacl 做 sealed box 加密。这个仓库用 pnpm，别往项目里塞 npm 依赖，
- * 装到临时目录再用 NODE_PATH 指过去即可（只需一次）：
- *   npm i --prefix %TEMP%\nacl tweetnacl
+ * 依赖 libsodium-wrappers 做 sealed box 加密（GitHub 只认 libsodium 的
+ * crypto_box_seal；tweetnacl 的 box 输出不被接受，别换成它）。
+ * 这个仓库用 pnpm，别往项目里塞 npm 依赖，装到临时目录再用 NODE_PATH 指过去即可（只需一次）：
+ *   npm i --prefix %TEMP%\nacl libsodium-wrappers
  *   $env:NODE_PATH = "$env:TEMP\nacl\node_modules"
- *   node scripts\push-codes-secret.js
+ *   node scripts\push-codes-secret.cjs
  */
 const fs = require("fs");
 const path = require("path");
@@ -25,11 +26,11 @@ const CODES = path.join(__dirname, "..", "licenses", "codes.txt");
 /** encrypted_value 是 base64 字符串，GitHub 限制 48KB = 49152 字符 */
 const MAX_ENCRYPTED_B64 = 49152;
 
-let nacl;
+let sodium;
 try {
-  nacl = require("tweetnacl");
+  sodium = require("libsodium-wrappers");
 } catch {
-  console.error("缺少 tweetnacl，请先执行：npm i --no-save tweetnacl");
+  console.error("缺少 libsodium-wrappers，请先执行：npm i --prefix %TEMP%\\nacl libsodium-wrappers");
   process.exit(1);
 }
 
@@ -58,6 +59,7 @@ const H = (tok) => ({
 });
 
 (async () => {
+  await sodium.ready;
   const tok = token();
   if (!tok) {
     console.error("拿不到 GitHub token：请设置 GITHUB_TOKEN 环境变量");
@@ -89,10 +91,14 @@ const H = (tok) => ({
   }
   const { key, key_id } = await kr.json();
 
-  const eph = nacl.box.keyPair();
-  const boxed = nacl.box(Buffer.from(b64, "utf8"), new Uint8Array(24), Buffer.from(key, "base64"), eph.secretKey);
-  const sealed = Buffer.concat([Buffer.from(eph.publicKey), Buffer.from(boxed)]);
+  const sealed = Buffer.from(
+    sodium.crypto_box_seal(new Uint8Array(Buffer.from(b64, "utf8")), new Uint8Array(Buffer.from(key, "base64"))),
+  );
   const encrypted_value = sealed.toString("base64");
+  if (encrypted_value.length > MAX_ENCRYPTED_B64) {
+    console.error("加密后仍超过 GitHub 上限：", encrypted_value.length);
+    process.exit(7);
+  }
 
   const pr = await fetch(`https://api.github.com/repos/${REPO}/actions/secrets/${NAME}`, {
     method: "PUT",

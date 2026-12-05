@@ -121,11 +121,11 @@ PowerShell 要用 `HttpWebRequest` + `AllowAutoRedirect=false` 手动取 `Locati
 更新码表（本机 `licenses/codes.txt` 为唯一真源，改完重新出包才生效）：
 
 ```powershell
-# 一次性准备（tweetnacl 只装到临时目录，不动项目依赖）
-npm i --prefix "$env:TEMP\nacl" tweetnacl
+# 一次性准备（libsodium-wrappers 只装到临时目录，不动项目依赖）
+npm i --prefix "$env:TEMP\nacl" libsodium-wrappers
 # 之后每次改完码表跑这条：自动判断是否 gzip、加密并写入 secret
 $env:NODE_PATH = "$env:TEMP\nacl\node_modules"
-node scripts\push-codes-secret.js
+node scripts\push-codes-secret.cjs
 ```
 
 码表 ≤ 27KB 时是 `base64(原文)`；超过则自动 `base64(gzip(原文))`（GitHub 单个 secret 加密后上限 48KB），
