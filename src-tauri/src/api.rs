@@ -784,18 +784,30 @@ fn fix_covers(items: &mut [Value], origin: &str) {
     }
 }
 
-async fn fetch_home_html(origin: &str) -> Result<String, String> {
-    let resp = crate::net::get(
-        &format!("{origin}/"),
-        Duration::from_secs(20),
-        Some("text/html"),
-        None,
-    )
-    .await?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+/// 抓 HTML 页面：与 Web 端一致做**两次尝试**（第二次前等 300ms）。
+/// 手机直连官网偶发超时，单次失败就回退成接口序，表现成「和 Web 版内容不一样」。
+async fn fetch_html(url: &str) -> Result<String, String> {
+    let mut last = String::from("页面抓取失败");
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        match crate::net::get(url, Duration::from_secs(20), Some("text/html"), None).await {
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    last = format!("HTTP {}", resp.status());
+                    continue;
+                }
+                return resp.text().await.map_err(|e| crate::net::err_text(&e));
+            }
+            Err(e) => last = e,
+        }
     }
-    resp.text().await.map_err(|e| crate::net::err_text(&e))
+    Err(last)
+}
+
+async fn fetch_home_html(origin: &str) -> Result<String, String> {
+    fetch_html(&format!("{origin}/")).await
 }
 
 /// 首页卡片序列 + 推荐池；页面拿不到时返回 None（调用方退回推荐流）。
@@ -1005,11 +1017,7 @@ fn parse_order_page(html: &str) -> (Vec<i64>, usize) {
 }
 
 async fn fetch_order_page(url: &str) -> Result<(Vec<i64>, usize), String> {
-    let resp = crate::net::get(url, Duration::from_secs(20), Some("text/html"), None).await?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    let html = resp.text().await.map_err(|e| crate::net::err_text(&e))?;
+    let html = fetch_html(url).await?;
     Ok(parse_order_page(&html))
 }
 
@@ -1227,11 +1235,7 @@ fn parse_single_grid(html: &str) -> (Vec<i64>, usize) {
 
 async fn fetch_channel_order_page(cate: &str, sub: &str, n: usize) -> Result<(Vec<i64>, usize), String> {
     let url = format!("{}{}", crate::net::base(), channel_page_url(cate, sub, n));
-    let resp = crate::net::get(&url, Duration::from_secs(20), Some("text/html"), None).await?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    let html = resp.text().await.map_err(|e| crate::net::err_text(&e))?;
+    let html = fetch_html(&url).await?;
     if cate == "new" {
         let (ids, pages) = parse_single_grid(&html);
         return Ok((ids, pages.clamp(1, CH_ORDER_MAX_PAGES)));
@@ -1722,11 +1726,7 @@ fn parse_rank_page(html: &str) -> Vec<Value> {
 
 async fn fetch_rank_page(kind: &str) -> Result<Vec<Value>, String> {
     let url = format!("{}/ranks/{kind}/", base());
-    let resp = crate::net::get(&url, Duration::from_secs(20), Some("text/html"), None).await?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    let html = resp.text().await.map_err(|e| crate::net::err_text(&e))?;
+    let html = fetch_html(&url).await?;
     Ok(parse_rank_page(&html))
 }
 
