@@ -114,9 +114,22 @@ PowerShell 要用 `HttpWebRequest` + `AllowAutoRedirect=false` 手动取 `Locati
 
 | Secret | 作用 | 缺失后果 |
 | :--- | :--- | :--- |
-| `HG_LICENSE_CODES_B64` | 激活码表（base64） | 打出**没人能激活**的包 |
+| `HG_LICENSE_CODES_B64` | 激活码表（base64；超过 ~27KB 需 gzip 后再 base64，workflow 会自动识别 gzip） | 打出**没人能激活**的包 |
 | `ANDROID_DEBUG_KEYSTORE_B64` | 固定 debug keystore | 每次 CI 签名都不同，**装不上覆盖旧版** |
 | `TAURI_SIGNING_PRIVATE_KEY` / `_PASSWORD` | Windows 更新签名 | 不生成 `.sig`，自动更新失效 |
+
+更新码表（本机 `licenses/codes.txt` 为唯一真源，改完重新出包才生效）：
+
+```powershell
+# 一次性准备（tweetnacl 只装到临时目录，不动项目依赖）
+npm i --prefix "$env:TEMP\nacl" tweetnacl
+# 之后每次改完码表跑这条：自动判断是否 gzip、加密并写入 secret
+$env:NODE_PATH = "$env:TEMP\nacl\node_modules"
+node scripts\push-codes-secret.js
+```
+
+码表 ≤ 27KB 时是 `base64(原文)`；超过则自动 `base64(gzip(原文))`（GitHub 单个 secret 加密后上限 48KB），
+`mobile.yml` 两种都能识别。手工版：`[Convert]::ToBase64String([IO.File]::ReadAllBytes('licenses\codes.txt'))` 再粘贴到 Secret。
 
 ### 6. 网络
 

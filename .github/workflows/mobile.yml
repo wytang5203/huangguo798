@@ -65,8 +65,16 @@ jobs:
         run: |
           mkdir -p licenses
           if [ -n "${CODES_B64:-}" ]; then
-            echo "$CODES_B64" | base64 -d | tr -d '\r' > licenses/codes.txt
-            echo "codes=$(wc -l < licenses/codes.txt)"
+            echo "$CODES_B64" | base64 -d > licenses/.codes.raw
+            # secret 可能是 gzip 压缩过的（码多时 base64 会超 GitHub 48KB 上限），自动识别
+            if gzip -t licenses/.codes.raw 2>/dev/null; then
+              gunzip -c licenses/.codes.raw > licenses/codes.txt
+            else
+              cp licenses/.codes.raw licenses/codes.txt
+            fi
+            rm -f licenses/.codes.raw
+            sed -i 's/\r$//' licenses/codes.txt
+            echo "codes=$(grep -cv '^[[:space:]]*\(#\|$\)' licenses/codes.txt) lines=$(wc -l < licenses/codes.txt)"
           else
             echo "::warning::未配置 HG_LICENSE_CODES_B64，激活码表为空（没人能激活！）"
             : > licenses/codes.txt
@@ -148,8 +156,16 @@ jobs:
         run: |
           mkdir -p licenses
           if [ -n "${CODES_B64:-}" ]; then
-            echo "$CODES_B64" | base64 -d | tr -d '\r' > licenses/codes.txt
-            echo "codes=$(wc -l < licenses/codes.txt)"
+            echo "$CODES_B64" | base64 -d > licenses/.codes.raw
+            # secret 可能是 gzip 压缩过的（码多时 base64 会超 GitHub 48KB 上限），自动识别
+            if gzip -t licenses/.codes.raw 2>/dev/null; then
+              gunzip -c licenses/.codes.raw > licenses/codes.txt
+            else
+              cp licenses/.codes.raw licenses/codes.txt
+            fi
+            rm -f licenses/.codes.raw
+            sed -i 's/\r$//' licenses/codes.txt
+            echo "codes=$(grep -cv '^[[:space:]]*\(#\|$\)' licenses/codes.txt) lines=$(wc -l < licenses/codes.txt)"
           else
             echo "::warning::未配置 HG_LICENSE_CODES_B64，激活码表为空（没人能激活！）"
             : > licenses/codes.txt
@@ -232,8 +248,16 @@ jobs:
         run: |
           mkdir -p licenses
           if [ -n "${CODES_B64:-}" ]; then
-            echo "$CODES_B64" | base64 -d | tr -d '\r' > licenses/codes.txt
-            echo "codes=$(wc -l < licenses/codes.txt)"
+            echo "$CODES_B64" | base64 -d > licenses/.codes.raw
+            # secret 可能是 gzip 压缩过的（码多时 base64 会超 GitHub 48KB 上限），自动识别
+            if gzip -t licenses/.codes.raw 2>/dev/null; then
+              gunzip -c licenses/.codes.raw > licenses/codes.txt
+            else
+              cp licenses/.codes.raw licenses/codes.txt
+            fi
+            rm -f licenses/.codes.raw
+            sed -i 's/\r$//' licenses/codes.txt
+            echo "codes=$(grep -cv '^[[:space:]]*\(#\|$\)' licenses/codes.txt) lines=$(wc -l < licenses/codes.txt)"
           else
             echo "::warning::未配置 HG_LICENSE_CODES_B64，激活码表为空（没人能激活！）"
             : > licenses/codes.txt
