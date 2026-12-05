@@ -42,6 +42,9 @@ const CHANNEL_TABS: Record<string, { sub: string; name: string }[]> = {
   ],
 };
 
+/** 默认选中的子分类：官网短剧/漫剧落地时高亮的是「当前热播」，不是第一个 tab */
+const DEFAULT_SUB: Record<string, string> = { "ai-duanju": "hot", "ai-manju": "hot" };
+
 /** 从错误串判断该分类是否已「下线」(410/404/已删除) → 前端直接隐藏 */
 function isGone(msg: string): boolean {
   return /(410|404|not found|不存在|已下线|已删除|已移除|Gone|Removed)/i.test(msg);
@@ -99,8 +102,8 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
     setLoading(m => ({ ...m, [key]: true }));
     setErrors(m => ({ ...m, [key]: "" }));
     try {
-      // 总览预览取该频道第一个子分类（原创=全部原创，短剧/漫剧=最近更新）
-      const sub = CHANNEL_TABS[key]?.[0]?.sub ?? "";
+      // 总览预览跟频道详情页默认选中保持一致（短剧/漫剧 = 当前热播）
+      const sub = DEFAULT_SUB[key] ?? CHANNEL_TABS[key]?.[0]?.sub ?? "";
       const result = await api.category(key, 1, 8, sub);
       if (mounted.current) setRows(m => ({ ...m, [key]: result?.items || [] }));
     } catch (error) {
@@ -218,7 +221,7 @@ function PreviewStatus({ name, loading, error, onRetry }: { name: string; loadin
 export function ChannelPage({ cate, name, onBack, wide }: { cate: string; name: string; onBack: () => void; wide: boolean }) {
   const { push } = useStore();
   const tabs = CHANNEL_TABS[cate] || [];
-  const [sub, setSub] = useState(tabs[0]?.sub ?? "");
+  const [sub, setSub] = useState(DEFAULT_SUB[cate] ?? tabs[0]?.sub ?? "");
   const [items, setItems] = useState<VideoCard[]>([]);
   const [page, setPage] = useState(0);
   const [pages, setPages] = useState(1);

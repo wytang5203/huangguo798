@@ -62,10 +62,9 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
     setLoading(true);
     setError("");
     try {
-      /* 首屏在推荐流前 4 页里随机取一页作为起点：官方推荐序列是固定顺序
-         （连续 4 次请求首 5 条完全一致），固定取第 1 页就会「每次启动一模一样」。
-         翻页仍按 page+1 继续，随机只影响起点，不破坏推荐排序。 */
-      const target = reset ? 1 + Math.floor(Math.random() * 4) : p;
+      /* 首屏固定第 1 页：服务端第 1 页给的就是官网首页的卡片顺序
+         （黄果原创 → 精选推荐 → 最近上新 → 热播短剧），随机起点会直接打乱它。 */
+      const target = reset ? 1 : p;
       /* 不加 UI 侧超时：网络层本身每次请求 20s 超时、失败自动重试 3 次，
          线路通时 1~3s 就返回，线路不通时也会自己抛错走到下面的 catch。 */
       const res = await api.feed(target, 10);

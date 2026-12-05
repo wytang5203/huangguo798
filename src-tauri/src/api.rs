@@ -551,9 +551,363 @@ pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
 
 /* ───────────────────────── 列表 ───────────────────────── */
 
+/* ───────────────────────── 首页 ───────────────────────── */
+
+const HOME_TTL: Duration = Duration::from_secs(5 * 60);
+/// 首页卡片序列 + 后续接续用的推荐池
+static HOME_CACHE: Lazy<Mutex<HashMap<String, (Instant, Vec<Value>, Vec<Value>)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// 页面上的计数文本 → 数值：3.6w → 36000、1.2万 → 12000、5550 → 5550
+fn count_from_text(text: &str) -> i64 {
+    let s = text.trim();
+    let mut num = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() || (ch == '.' && !num.contains('.')) {
+            num.push(ch);
+        } else {
+            break;
+        }
+    }
+    let n: f64 = num.parse().unwrap_or(0.0);
+    let mul = match s[num.len()..].chars().next() {
+        Some('亿') => 1e8,
+        Some('万') | Some('W') | Some('w') => 1e4,
+        Some('K') | Some('k') => 1e3,
+        _ => 1.0,
+    };
+    (n * mul).round() as i64
+}
+
+/// `key="value"` 的属性值
+fn attr_of(block: &str, key: &str) -> String {
+    let pat = format!("{key}=\"");
+    if let Some(i) = block.find(&pat) {
+        let from = i + pat.len();
+        if let Some(c) = block[from..].find('"') {
+            return block[from..from + c].to_string();
+        }
+    }
+    String::new()
+}
+
+/// `<tag class="cls" ...>纯文本</tag>` 的文本（cls 精确匹配）
+fn class_text(block: &str, cls: &str) -> String {
+    let pat = format!("class=\"{cls}\"");
+    let Some(i) = block.find(&pat) else {
+        return String::new();
+    };
+    let after = &block[i + pat.len()..];
+    let Some(gt) = after.find('>') else {
+        return String::new();
+    };
+    let rest = &after[gt + 1..];
+    match rest.find('<') {
+        Some(lt) => rest[..lt].trim().to_string(),
+        None => String::new(),
+    }
+}
+
+/// 元素内部 HTML（到第一个 `</span>` 为止）
+fn span_inner(block: &str, cls: &str) -> String {
+    let pat = format!("class=\"{cls}\"");
+    let Some(i) = block.find(&pat) else {
+        return String::new();
+    };
+    let after = &block[i + pat.len()..];
+    let Some(gt) = after.find('>') else {
+        return String::new();
+    };
+    let rest = &after[gt + 1..];
+    match rest.find("</span>") {
+        Some(end) => rest[..end].to_string(),
+        None => String::new(),
+    }
+}
+
+/// 元素内部 HTML（到第一个 `</div>` 为止）
+fn div_inner(block: &str, cls: &str) -> String {
+    let pat = format!("class=\"{cls}\"");
+    let Some(i) = block.find(&pat) else {
+        return String::new();
+    };
+    let after = &block[i + pat.len()..];
+    let Some(gt) = after.find('>') else {
+        return String::new();
+    };
+    let rest = &after[gt + 1..];
+    match rest.find("</div>") {
+        Some(end) => rest[..end].to_string(),
+        None => String::new(),
+    }
+}
+
+/// 「9.5分」→ 9.5（保留小数，不能走四舍五入的 count_from_text）
+fn score_from_text(text: &str) -> f64 {
+    let mut num = String::new();
+    let mut started = false;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() || (ch == '.' && !num.contains('.')) {
+            num.push(ch);
+            started = true;
+        } else if started {
+            break;
+        }
+    }
+    num.parse().unwrap_or(0.0)
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut out = String::new();
+    let mut skip = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => skip = true,
+            '>' => skip = false,
+            _ if !skip => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 「更新至10集」→ (10,false)、「全16集」→ (16,true)
+fn ep_info(text: &str) -> (i64, bool) {
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    (
+        digits.parse().unwrap_or(0),
+        text.contains('全') && text.contains('集'),
+    )
+}
+
+/**
+ * 官网首页的卡片顺序：黄果原创 → 精选推荐 → 最近上新 → 热播短剧，共 42 条。
+ *
+ * `/api/feed/recommend` 只对得上第四块「热播短剧」，而且个别位次还不一样
+ * （7628/323 互换），首屏前两块接口里根本没有对应顺序 —— 首页要保持一致
+ * 只能取页面顺序，详情再用列表接口池补齐。
+ */
+fn parse_home_cards(html: &str) -> Vec<Value> {
+    const CLS: &str = "hg-drama-card";
+    const ID: &str = "data-track-item-id=\"";
+    // 只认卡片 div 自己的类名（`hg-drama-card__cover` 之类的子元素不算）
+    let mut starts: Vec<usize> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(i) = html[cursor..].find(CLS) {
+        let at = cursor + i;
+        let tail = &html[at + CLS.len()..];
+        let boundary = matches!(tail.chars().next(), Some('"') | Some(' '));
+        // 卡片 div 的 id 属性紧随 class 之后（切片按字符边界回退，避免切碎中文）
+        let window = tail.get(..600).unwrap_or(tail);
+        if boundary && window.contains(ID) {
+            starts.push(at);
+        }
+        cursor = at + CLS.len();
+    }
+
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    for (n, &s) in starts.iter().enumerate() {
+        let e = starts.get(n + 1).copied().unwrap_or(html.len());
+        let block = &html[s..e];
+        let kind = attr_of(block, "data-track-item-type");
+        if !kind.is_empty() && kind != "video" {
+            continue; // 首页也会混排帖子卡片
+        }
+        let id: i64 = attr_of(block, "data-track-item-id").parse().unwrap_or(0);
+        if id == 0 || !seen.insert(id) {
+            continue;
+        }
+        let ep_text = class_text(block, "hg-drama-card__episode");
+        let (ep, finished) = ep_info(&ep_text);
+        let score_text = class_text(block, "hg-drama-card__score");
+        let views = strip_tags(&span_inner(block, "hg-drama-card__views"));
+        let badges = strip_tags(&span_inner(block, "hg-drama-card__badges"));
+        let sr = {
+            let i = block.find("sr-only\">").map(|i| i + 9).unwrap_or(0);
+            if i > 0 {
+                let rest = &block[i..];
+                rest.find('》')
+                    .map(|j| {
+                        let r = &rest[j + 3..];
+                        r.find('<')
+                            .map(|k| r[..k].trim().trim_end_matches("题材").to_string())
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        };
+        let tags: Vec<String> = if sr.is_empty() { Vec::new() } else { vec![sr] };
+        let is_original = if badges.contains("原创") { 1 } else { 0 };
+        out.push(json!({
+            "id": id,
+            "title": attr_of(block, "data-track-title"),
+            "cover": attr_of(block, "data-src"),
+            "tags": tags,
+            "score": score_from_text(&score_text),
+            "episode_count": ep,
+            "total_episodes": 0,
+            "is_finished": finished,
+            "is_original": is_original,
+            "hot": count_from_text(&views),
+            "like_count": 0,
+            "collect_count": 0,
+            "comment_count": 0,
+        }));
+    }
+    out
+}
+
+/// 图床 origin（home/latest、home/recommends 的 cover 只有半截路径）
+fn image_origin(items: &[Value]) -> Option<String> {
+    for v in items {
+        let cover = v.get("cover").and_then(|c| c.as_str()).unwrap_or("");
+        if cover.starts_with("http") {
+            if let Ok(u) = url::Url::parse(cover) {
+                return Some(u.origin().ascii_serialization());
+            }
+        }
+    }
+    None
+}
+
+fn fix_covers(items: &mut [Value], origin: &str) {
+    for v in items.iter_mut() {
+        let cover = v.get("cover").and_then(|c| c.as_str()).unwrap_or("").to_string();
+        if !cover.is_empty() && !cover.starts_with("http") {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("cover".into(), json!(format!("{origin}{cover}")));
+            }
+        }
+    }
+}
+
+async fn fetch_home_html(origin: &str) -> Result<String, String> {
+    let resp = crate::net::get(
+        &format!("{origin}/"),
+        Duration::from_secs(20),
+        Some("text/html"),
+        None,
+    )
+    .await?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.text().await.map_err(|e| crate::net::err_text(&e))
+}
+
+/// 首页卡片序列 + 推荐池；页面拿不到时返回 None（调用方退回推荐流）。
+async fn official_home(state: &Api) -> Option<(Vec<Value>, Vec<Value>)> {
+    let origin = base();
+    if let Ok(guard) = HOME_CACHE.lock() {
+        if let Some((at, items, rec)) = guard.get(&origin) {
+            if at.elapsed() < HOME_TTL {
+                return Some((items.clone(), rec.clone()));
+            }
+        }
+    }
+
+    let (page_res, videos_res, latest_res) = tokio::join!(
+        fetch_home_html(&origin),
+        state.get("/api/videos?page=1&size=100"),
+        state.get("/api/home/latest?page=1&size=100"),
+    );
+    let html = page_res.ok()?;
+    let videos: Vec<Value> = videos_res
+        .ok()
+        .and_then(|v| v.get("items").and_then(|i| i.as_array()).cloned())
+        .unwrap_or_default();
+    let latest: Vec<Value> = latest_res
+        .ok()
+        .and_then(|v| v.get("items").and_then(|i| i.as_array()).cloned())
+        .unwrap_or_default();
+    let cards = parse_home_cards(&html);
+    if cards.is_empty() {
+        return None;
+    }
+
+    let mut pooled: Vec<Value> = videos.clone();
+    pooled.extend(latest.iter().cloned());
+    let img_origin = image_origin(&pooled).or_else(|| image_origin(&cards));
+    let by_id: HashMap<i64, Value> = pooled
+        .iter()
+        .filter_map(|v| v.get("id").and_then(|i| i.as_i64()).map(|id| (id, v.clone())))
+        .collect();
+
+    let mut items: Vec<Value> = Vec::with_capacity(cards.len());
+    for card in cards {
+        let id = card.get("id").and_then(|i| i.as_i64()).unwrap_or(0);
+        match by_id.get(&id) {
+            Some(extra) => {
+                // 顺序按页面，字段以接口为准；封面用页面上的完整地址（带 auth_key）
+                let page_cover = card.get("cover").and_then(|c| c.as_str()).unwrap_or("");
+                let mut merged = extra.clone();
+                if page_cover.starts_with("http") {
+                    if let Some(obj) = merged.as_object_mut() {
+                        obj.insert("cover".into(), json!(page_cover));
+                    }
+                }
+                items.push(merged);
+            }
+            None => items.push(card),
+        }
+    }
+
+    let mut rec = videos;
+    if let Some(o) = img_origin {
+        fix_covers(&mut items, &o);
+        fix_covers(&mut rec, &o);
+    }
+    if let Ok(mut guard) = HOME_CACHE.lock() {
+        guard.insert(origin, (Instant::now(), items.clone(), rec.clone()));
+    }
+    Some((items, rec))
+}
+
 #[tauri::command]
 pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Value, String> {
-    // 首页固定用「推荐」流（与官方首页首屏同源）；接口异常或返回空列表时退回 /api/videos 默认排序。
+    let page = page.max(1);
+    let size = size.clamp(1, 50);
+
+    if let Some((items, rec)) = official_home(&state).await {
+        if !items.is_empty() {
+            let home_pages = ((items.len() as u32 + size - 1) / size).max(1);
+            if page <= home_pages {
+                let start = ((page - 1) * size) as usize;
+                let slice: Vec<Value> = items.iter().skip(start).take(size as usize).cloned().collect();
+                return Ok(json!({
+                    "items": slice,
+                    "pagination": { "page": page, "size": size, "total": items.len(), "pages": home_pages }
+                }));
+            }
+            // 官网首页就这几十条：翻完接着走推荐流，跳过首页里已经出现过的那批
+            let seen: HashSet<i64> = items
+                .iter()
+                .filter_map(|v| v.get("id").and_then(|i| i.as_i64()))
+                .collect();
+            let rest: Vec<Value> = rec
+                .iter()
+                .filter(|v| !seen.contains(&v.get("id").and_then(|i| i.as_i64()).unwrap_or(0)))
+                .cloned()
+                .collect();
+            let start = ((page - home_pages - 1) * size) as usize;
+            let slice: Vec<Value> = rest.iter().skip(start).take(size as usize).cloned().collect();
+            let rest_pages = ((rest.len() as f64) / (size as f64)).ceil().max(1.0) as u32;
+            return Ok(json!({
+                "items": slice,
+                "pagination": {
+                    "page": page,
+                    "size": size,
+                    "total": items.len() + rest.len(),
+                    "pages": home_pages + rest_pages
+                }
+            }));
+        }
+    }
+
+    // 兜底：原推荐流；接口异常或返回空列表时退回 /api/videos 默认排序。
     let path = format!("/api/feed/recommend?page={page}&size={size}");
     if let Ok(v) = state.get(&path).await {
         let has_items = v
@@ -871,13 +1225,123 @@ pub async fn api_categories() -> Result<Value, String> {
     }
 }
 
+/* ───────────────────────── 排行榜 ───────────────────────── */
+
+const RANK_TTL: Duration = Duration::from_secs(5 * 60);
+static RANK_CACHE: Lazy<Mutex<HashMap<String, (Instant, Value)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/**
+ * 官网 `/ranks/{hot|recommend|potential}/` 的 SSR 榜单。
+ *
+ * 热播榜是两套数据：接口 `/api/ranks/hot` 只按「热力指数」给 20 条，
+ * 页面按「实时热度」排且集合都不同 —— 要跟官网一致只能以页面为准。
+ * 页面里每条自带标题/封面/标签/评分/指数，不需要再逐条查详情。
+ */
+fn parse_rank_page(html: &str) -> Vec<Value> {
+    let start = match html.find("class=\"hg-rank-list\"") {
+        Some(s) => s,
+        None => return Vec::new(),
+    };
+    let seg = &html[start..];
+    const MARK: &str = "<div class=\"hg-rank-item\"";
+    let mut starts: Vec<usize> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(i) = seg[cursor..].find(MARK) {
+        starts.push(cursor + i);
+        cursor += i + MARK.len();
+    }
+
+    let mut out: Vec<Value> = Vec::new();
+    for (n, &s) in starts.iter().enumerate() {
+        let e = starts.get(n + 1).copied().unwrap_or(seg.len());
+        let block = &seg[s..e];
+        let id: i64 = attr_of(block, "data-track-id").parse().unwrap_or(0);
+        if id == 0 {
+            continue;
+        }
+        let ep_text = class_text(block, "hg-rank-item__ep");
+        let (ep, finished) = ep_info(&ep_text);
+        let tags_html = div_inner(block, "hg-rank-item__tags");
+        let tags: Vec<String> = {
+            let mut list = Vec::new();
+            let mut rest = tags_html.as_str();
+            while let Some(i) = rest.find("<a ") {
+                rest = &rest[i..];
+                let gt = match rest.find('>') {
+                    Some(g) => g,
+                    None => break,
+                };
+                let href = attr_of(&rest[..gt], "href");
+                let body = &rest[gt + 1..];
+                let close = match body.find("</a>") {
+                    Some(c) => c,
+                    None => break,
+                };
+                if href.starts_with("/tag/") {
+                    let name = body[..close].trim();
+                    if !name.is_empty() {
+                        list.push(name.to_string());
+                    }
+                }
+                rest = &body[close + 4..];
+            }
+            list
+        };
+        let score_text = strip_tags(&span_inner(block, "hg-rank-item__score"));
+        out.push(json!({
+            "rank": out.len() + 1,
+            "video_id": id,
+            "title": attr_of(block, "data-track-title"),
+            "cover": attr_of(block, "data-src"),
+            "cate_name": attr_of(block, "data-track-type-name"),
+            "tags": tags,
+            "score": score_from_text(&score_text),
+            "metric_label": class_text(block, "hg-rank-item__heat-label"),
+            "metric_value": count_from_text(&class_text(block, "hg-rank-item__heat-value")),
+            "episode_count": ep,
+            "is_finished": finished,
+        }));
+    }
+    out
+}
+
+async fn fetch_rank_page(kind: &str) -> Result<Vec<Value>, String> {
+    let url = format!("{}/ranks/{kind}/", base());
+    let resp = crate::net::get(&url, Duration::from_secs(20), Some("text/html"), None).await?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let html = resp.text().await.map_err(|e| crate::net::err_text(&e))?;
+    Ok(parse_rank_page(&html))
+}
+
 #[tauri::command]
 pub async fn api_rank(state: State<'_, Api>, kind: String) -> Result<Value, String> {
     let kind = match kind.as_str() {
         "recommend" | "potential" => kind,
         _ => "hot".to_string(),
     };
-    state.get(&format!("/api/ranks/{kind}")).await
+    let key = format!("{}|{kind}", base());
+    if let Ok(guard) = RANK_CACHE.lock() {
+        if let Some((at, data)) = guard.get(&key) {
+            if at.elapsed() < RANK_TTL {
+                return Ok(data.clone());
+            }
+        }
+    }
+
+    match fetch_rank_page(&kind).await {
+        Ok(items) if !items.is_empty() => {
+            let data = json!({ "type": kind, "items": items });
+            if let Ok(mut guard) = RANK_CACHE.lock() {
+                guard.insert(key, (Instant::now(), data.clone()));
+            }
+            Ok(data)
+        }
+        // 官网改版 / 网络失败：退回接口原始榜单，至少不是空的
+        _ => state.get(&format!("/api/ranks/{kind}")).await,
+    }
 }
 
 #[tauri::command]

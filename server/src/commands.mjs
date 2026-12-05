@@ -305,10 +305,156 @@ export async function api_me(_args, ctx) {
   return me;
 }
 
+/* ───────────────────────── 首页 ───────────────────────── */
+
+const HOME_TTL = 5 * 60 * 1000;
+const homeCache = new Map();
+
+/** 页面计数文本 → 数值：3.6w → 36000、1.2万 → 12000 */
+function countFromText(text) {
+  const m = /([\d.]+)\s*(亿|万|W|w|K|k)?/.exec(String(text || ""));
+  if (!m) return 0;
+  const n = Number(m[1]) || 0;
+  const unit = m[2];
+  if (unit === "亿") return Math.round(n * 1e8);
+  if (unit === "万" || unit === "W" || unit === "w") return Math.round(n * 1e4);
+  if (unit === "K" || unit === "k") return Math.round(n * 1e3);
+  return Math.round(n);
+}
+
+/**
+ * 官网首页的卡片顺序：黄果原创 → 精选推荐 → 最近上新 → 热播短剧，共 42 条。
+ *
+ * `/api/feed/recommend` 只对得上第四块「热播短剧」，而且个别位次还不一样
+ * （7628/323 互换），首屏前两块接口里根本没有对应顺序 —— 首页要保持一致
+ * 只能取页面顺序，详情再用列表接口池补齐。
+ */
+function parseHomeCards(html) {
+  // class 有变体（如 hg-home-featured-desktop-only），不能写死
+  const marks = [...html.matchAll(/<div class="[^"]*hg-drama-card[^"]*" data-track-item-id="(\d+)"/g)];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < marks.length; i += 1) {
+    const id = Number(marks[i][1]);
+    if (!id || seen.has(id)) continue;
+    const seg = html.slice(marks[i].index, marks[i + 1]?.index ?? marks[i].index + 4000);
+    const type = /data-track-item-type="([^"]*)"/.exec(seg)?.[1];
+    if (type && type !== "video") continue; // 首页也会混排帖子卡片
+    seen.add(id);
+    const epText = /hg-drama-card__episode"[^>]*>([^<]*)</.exec(seg)?.[1] || "";
+    const scoreText = /hg-drama-card__score"[^>]*>([^<]*)</.exec(seg)?.[1] || "";
+    const viewsText = /hg-drama-card__views"[^>]*>([\s\S]{0,200}?)<\/span>/.exec(seg)?.[1]?.replace(/<[^>]+>/g, "") || "";
+    const badgeSeg = /hg-drama-card__badges"[^>]*>([\s\S]{0,400}?)<\/span><\/span>/.exec(seg)?.[1] || "";
+    const theme = /sr-only">《[^》]*》([^<]*)</.exec(seg)?.[1]?.trim() || "";
+    out.push({
+      id,
+      title: /data-track-title="([^"]*)"/.exec(seg)?.[1] || "",
+      cover: /data-src="([^"]+)"/.exec(seg)?.[1] || "",
+      tags: theme ? [theme.replace(/题材$/, "")] : [],
+      score: Number(/([\d.]+)\s*分/.exec(scoreText)?.[1]) || 0,
+      episode_count: Number(/(\d+)\s*集/.exec(epText)?.[1]) || 0,
+      total_episodes: 0,
+      is_finished: /全\s*\d+\s*集/.test(epText),
+      is_original: /原创/.test(badgeSeg) ? 1 : 0,
+      hot: countFromText(viewsText),
+      like_count: 0,
+      collect_count: 0,
+      comment_count: 0,
+    });
+  }
+  return out;
+}
+
+/** 图床 origin（从任意完整封面里取）：home/latest、home/recommends 的 cover 只有半截路径 */
+function imageOrigin(items) {
+  for (const v of items || []) {
+    const m = /^(https?:\/\/[^/]+)\//.exec(String(v?.cover || ""));
+    if (m) return m[1];
+  }
+  return "";
+}
+
+function fixCovers(items, origin) {
+  if (!origin) return items;
+  for (const v of items || []) {
+    if (v?.cover && !/^https?:/i.test(v.cover)) v.cover = origin + v.cover;
+  }
+  return items;
+}
+
+async function officialHome(ctx) {
+  const key = net.base();
+  const hit = homeCache.get(key);
+  if (hit && Date.now() - hit.at < HOME_TTL) return hit;
+
+  const [pageRes, videos, latest] = await Promise.all([
+    net.get(`${key}/`, 20_000, "text/html"),
+    apiGet(ctx, "/api/videos?page=1&size=100").catch(() => null),
+    apiGet(ctx, "/api/home/latest?page=1&size=100").catch(() => null),
+  ]);
+  if (pageRes.status !== 200) throw new Error(`HTTP ${pageRes.status}`);
+  const cards = parseHomeCards(pageRes.body.toString("utf8"));
+  if (!cards.length) throw new Error("首页没有可解析的卡片");
+
+  const pooled = [...(videos?.items || []), ...(latest?.items || [])];
+  const origin = imageOrigin(pooled) || imageOrigin(cards);
+  const byId = new Map();
+  for (const v of pooled) byId.set(Number(v?.id), v);
+  const items = cards.map((c) => {
+    const extra = byId.get(c.id);
+    if (!extra) return c;
+    const merged = { ...c, ...extra };
+    // latest / recommends 的 cover 是半截路径，页面上的完整地址（带 auth_key）更可靠
+    if (/^https?:/i.test(String(c.cover || ""))) merged.cover = c.cover;
+    return merged;
+  });
+  fixCovers(items, origin);
+
+  // 首页第 4 块「热播短剧」就是推荐流的开头，翻过首页后用同一序列接着排（去掉已出现的）
+  const rec = fixCovers([...(videos?.items || [])], origin);
+  const entry = { at: Date.now(), items, rec };
+  homeCache.set(key, entry);
+  return entry;
+}
+
 export async function api_feed(args, ctx) {
-  const page = Number(args?.page) || 1;
-  const size = Number(args?.size) || 20;
-  // 首页固定用「推荐」流（与官方首页首屏同源）；异常/空列表退回 /api/videos 默认排序。
+  const page = Math.max(1, Number(args?.page) || 1);
+  const size = Math.max(1, Math.min(50, Number(args?.size) || 20));
+
+  let home = null;
+  try {
+    home = await officialHome(ctx);
+  } catch {
+    /* 官网改版 / 网络失败：走下面的推荐流兜底 */
+  }
+
+  const items = home?.items || [];
+  if (items.length) {
+    const homePages = Math.ceil(items.length / size);
+    if (page <= homePages) {
+      return {
+        items: items.slice((page - 1) * size, page * size),
+        pagination: { page, size, total: items.length, pages: homePages },
+      };
+    }
+    // 官网首页就这几十条：翻完接着走推荐流，跳过首页里已经出现过的那批
+    const seen = new Set(items.map((v) => v.id));
+    const rest = (home.rec || []).filter((v) => !seen.has(v.id));
+    const start = (page - homePages - 1) * size;
+    const slice = rest.slice(start, start + size);
+    return {
+      items: slice,
+      pagination: {
+        page,
+        size,
+        // 推荐流池子只有前 100 条：到底了就让前端收尾，别一直转圈
+        total: items.length + rest.length,
+        pages: homePages + Math.max(1, Math.ceil(rest.length / size)),
+      },
+    };
+  }
+
+  // 兜底：原推荐流；异常/空列表再退回 /api/videos 默认排序。
   try {
     const v = await apiGet(ctx, `/api/feed/recommend?page=${page}&size=${size}`);
     if (Array.isArray(v?.items) && v.items.length) return v;
@@ -439,19 +585,180 @@ function applyOfficialOrder(list, ids) {
   return [...head, ...tail];
 }
 
-/** 拉全量：先取第 1 页拿到总页数，剩余页并发拉（接口单页上限 100，原创池 317 条 = 4 页） */
-async function fetchAllPages(ctx, path, size = 100) {
+/**
+ * 短剧 / 漫剧频道页的展示顺序缓存。
+ *
+ * 官网一个频道页会把三档 tab 的列表**同时渲染**出来，用 hidden 区分：
+ *   <div class="hg-card-grid is-active" data-channel-panel="hot" data-panel-total="1966">
+ *   <div class="hg-card-grid"           data-channel-panel="latest" data-panel-total="1771" hidden>
+ *   <div class="hg-card-grid"           data-channel-panel="random" data-panel-total="0"   hidden>
+ * 所以必须按 `data-channel-panel` 取面板，取「第一个 grid」永远只能拿到 latest。
+ *
+ * 分页 URL 也不是同一个前缀：
+ *   hot    → /{cate}/、/{cate}/hot/N/
+ *   latest → /{cate}/、/{cate}/N/    （第 1 页藏在默认页的 hidden 面板里）
+ *   random → /{cate}/random/、/{cate}/random/N/
+ */
+const CH_ORDER_TTL = 10 * 60 * 1000;
+/** 最多补到第 80 页（官网 hot 51 / latest 46 / 新剧 68 页，够用且防结构变化时无限翻） */
+const CH_ORDER_MAX_PAGES = 80;
+const chOrder = new Map();
+
+/** 前端子分类 → 官网面板名：最近更新 = latest、当前热播 = hot、精选推荐 = random */
+const SUB_PANEL = { new: "latest", hot: "hot", random: "random" };
+
+/** 频道 → 接口池路径（new 是全站 sort=new，不是分类路由） */
+const CHANNEL_POOL_PATH = {
+  "ai-duanju": "/api/videos/category/ai-duanju",
+  "ai-manju": "/api/videos/category/ai-manju",
+  new: "/api/videos?sort=new",
+};
+
+function channelPageUrl(cate, sub, n) {
+  const panel = SUB_PANEL[sub] || "hot";
+  if (panel === "random") return n === 1 ? `/${cate}/random/` : `/${cate}/random/${n}/`;
+  if (panel === "hot") return n === 1 ? `/${cate}/` : `/${cate}/hot/${n}/`;
+  return n === 1 ? `/${cate}/` : `/${cate}/${n}/`;
+}
+
+/** 解析指定面板：从该 grid 到分页器之间，容器外的推荐块不会被算进来 */
+function parsePanel(html, panel) {
+  const m = new RegExp(`data-channel-panel="${panel}" data-panel-total="(\\d+)"`).exec(html);
+  if (!m) return { ids: [], total: 0 };
+  const start = m.index;
+  const nextGrid = html.indexOf('<div class="hg-card-grid', start + 10);
+  const pager = html.indexOf("hg-channel-pager", start);
+  let end = html.length;
+  for (const v of [nextGrid, pager]) if (v > start && v < end) end = v;
+  const ids = [];
+  for (const x of html.slice(start, end).matchAll(/data-track-item-id="(\d+)"/g)) ids.push(Number(x[1]));
+  return { ids, total: Number(m[1]) };
+}
+
+/**
+ * 官网 `/newest`（新剧）是单档整页列表，容器没有 data-channel-panel，
+ * 也没有 tab；直接取第一个 grid 到分页器之间的卡片，页数从分页器的 data-pages 取。
+ */
+function parseSingleGrid(html) {
+  const start = html.indexOf('<div class="hg-card-grid');
+  if (start < 0) return { ids: [], pages: 1 };
+  const pager = html.indexOf("hg-channel-pager", start);
+  const end = pager > start ? pager : html.length;
+  const ids = [];
+  for (const x of html.slice(start, end).matchAll(/data-track-item-id="(\d+)"/g)) ids.push(Number(x[1]));
+  const pages = Number(/data-hg-pager-jump[^>]*data-pages="(\d+)"/.exec(html)?.[1]) || 1;
+  return { ids, pages };
+}
+
+function channelOrderUrl(cate, sub, n) {
+  if (cate === "new") return n === 1 ? "/newest" : `/newest/${n}/`;
+  return channelPageUrl(cate, sub, n);
+}
+
+/** 抓一页官网顺序；代理隧道偶发 ECONNRESET，重试一次再放弃 */
+async function fetchChannelOrderPage(cate, sub, n, tries = 2) {
+  const url = net.base() + channelOrderUrl(cate, sub, n);
+  for (let i = 0; i < tries; i += 1) {
+    try {
+      const res = await net.get(url, 20_000, "text/html");
+      if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+      const html = res.body.toString("utf8");
+      if (cate === "new") return parseSingleGrid(html);
+      const p = parsePanel(html, SUB_PANEL[sub] || "hot");
+      const per = p.ids.length || 39;
+      const pages = Math.ceil((p.total || per) / per);
+      return { ids: p.ids, pages: Math.min(Math.max(1, pages), CH_ORDER_MAX_PAGES) };
+    } catch (e) {
+      if (i === tries - 1) throw e;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  return { ids: [], pages: 1 };
+}
+
+/**
+ * 官网短剧 / 漫剧 / 新剧的展示顺序，**按需向后补页**。
+ *
+ * 官网这些列表各 46~68 页，代理下单页 1.5~3s，后台一次性抓完要一两分钟且经常断；
+ * 而前端一次只需要 page*size 条。所以首次只抓第 1 页，翻页时再补，
+ * 每次最多补 3 页，超出已覆盖范围才发起请求。
+ */
+export async function officialChannelOrder(cate, sub, need = 0) {
+  const key = `${net.base()}|${cate}|${cate === "new" ? "newest" : SUB_PANEL[sub] || "hot"}`;
+  let entry = chOrder.get(key);
+  if (entry && Date.now() - entry.at >= CH_ORDER_TTL) entry = null;
+
+  if (!entry) {
+    const first = await fetchChannelOrderPage(cate, sub, 1);
+    entry = {
+      at: Date.now(),
+      ids: [...first.ids],
+      loaded: 1,
+      pages: Math.min(Math.max(1, first.pages || 1), CH_ORDER_MAX_PAGES),
+    };
+    chOrder.set(key, entry);
+  }
+
+  while (entry.loaded < entry.pages && entry.ids.length < need) {
+    const from = entry.loaded + 1;
+    const batch = Math.min(3, entry.pages - entry.loaded);
+    const results = await Promise.all(
+      Array.from({ length: batch }, (_, i) =>
+        fetchChannelOrderPage(cate, sub, from + i).catch(() => null),
+      ),
+    );
+    // 并发返回不代表页序，按数组顺序合并；中途某页失败就停在这个页号，下次再试
+    const seen = new Set(entry.ids);
+    let ok = 0;
+    while (ok < results.length && results[ok]?.ids.length) {
+      for (const id of results[ok].ids) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        entry.ids.push(id);
+      }
+      ok += 1;
+    }
+    entry.loaded = from + ok - 1;
+    entry.at = Date.now();
+    if (!ok) break;
+  }
+  return entry.ids;
+}
+
+/**
+ * 拉全量：接口单页最多给 200 条（传更大也只回 200），按 total 算页数后并发拉。
+ * 原创池 317 条 = 2 页；短剧池 1966 条 = 10 页。
+ */
+/** 单个接口页；失败重试一次（代理隧道偶发 ECONNRESET，整批并发时更容易断） */
+async function apiPage(ctx, url, tries = 2) {
+  for (let i = 0; i < tries; i += 1) {
+    try {
+      return await apiGet(ctx, url);
+    } catch {
+      if (i === tries - 1) return null;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  return null;
+}
+
+async function fetchAllPages(ctx, path, size = 200) {
   const url = (page) => `${path}${path.includes("?") ? "&" : "?"}page=${page}&size=${size}`;
   const first = await apiGet(ctx, url(1));
-  const out = Array.isArray(first?.items) ? [...first.items] : [];
-  const pages = Math.min(Number(first?.pagination?.pages) || 1, 20);
-  if (pages > 1) {
-    const rest = await Promise.all(
-      Array.from({ length: pages - 1 }, (_, i) => apiGet(ctx, url(i + 2)).catch(() => null)),
+  const byId = new Map();
+  for (const v of Array.isArray(first?.items) ? first.items : []) byId.set(v.id, v);
+  const total = Number(first?.pagination?.total) || byId.size;
+  // 加密网关固定单页 100 条（传 200 也只回 100），页数必须按它回传的 size 算
+  const per = Number(first?.pagination?.size) || size;
+  const pages = Math.min(Math.max(1, Math.ceil(total / per)), 20);
+  const BATCH = 5;
+  for (let start = 2; start <= pages; start += BATCH) {
+    const batch = await Promise.all(
+      Array.from({ length: Math.min(BATCH, pages - start + 1) }, (_, i) => apiPage(ctx, url(start + i))),
     );
-    for (const v of rest) if (Array.isArray(v?.items)) out.push(...v.items);
+    for (const v of batch) for (const item of Array.isArray(v?.items) ? v.items : []) byId.set(item.id, item);
   }
-  return out;
+  return [...byId.values()];
 }
 
 async function originalPoolData(ctx) {
@@ -491,21 +798,113 @@ async function originalPage(ctx, sub, page, size) {
 }
 
 /**
+ * 短剧 / 漫剧 / 新剧的接口池（顺序无用，只用来补详情字段）。
+ *
+ * 网关固定单页 100 条，1966 条要 20 页。首屏只等前 2 页（实测前 200 条已覆盖
+ * 官网第 1 页），之后**按需**继续补：官网顺序里前 need 条只要还有 id
+ * 不在池里，才再拉 3 页 —— 避免一进频道就把 20 页全拉一遍。
+ */
+const CH_POOL_TTL = 5 * 60 * 1000;
+const chPool = new Map();
+
+function channelPoolQuery(cate) {
+  const path = CHANNEL_POOL_PATH[cate] || `/api/videos/category/${cate}`;
+  return (p) => `${path}${path.includes("?") ? "&" : "?"}page=${p}&size=100`;
+}
+
+async function channelPoolData(ctx, cate) {
+  const key = `${net.base()}|${cate}`;
+  const hit = chPool.get(key);
+  if (hit && Date.now() - hit.at < CH_POOL_TTL) return hit;
+
+  const url = channelPoolQuery(cate);
+  const [first, second] = await Promise.all([apiPage(ctx, url(1)), apiPage(ctx, url(2))]);
+  if (!first) throw new Error("接口不可用");
+
+  const items = new Map();
+  for (const v of [...(first.items || []), ...(second?.items || [])]) items.set(v.id, v);
+  const total = Number(first.pagination?.total) || items.size;
+  const per = Number(first.pagination?.size) || 100;
+  const pages = Math.min(Math.max(1, Math.ceil(total / per)), 20);
+
+  const entry = {
+    at: Date.now(),
+    items,
+    total,
+    pages,
+    loaded: second?.items?.length ? 2 : 1,
+    full: pages <= 2,
+    pending: Promise.resolve(),
+  };
+  chPool.set(key, entry);
+  return entry;
+}
+
+/** 池里补到「官网前 need 条都有详情」为止；并发请求排队，避免重复拉同一批页 */
+async function channelPoolEnsure(ctx, cate, ids) {
+  const entry = await channelPoolData(ctx, cate);
+  const run = async () => {
+    const url = channelPoolQuery(cate);
+    while (!entry.full && entry.loaded < entry.pages) {
+      if (!ids.some((id) => !entry.items.has(id))) break;
+      const from = entry.loaded + 1;
+      const batch = Math.min(3, entry.pages - entry.loaded);
+      const results = await Promise.all(
+        Array.from({ length: batch }, (_, i) => apiPage(ctx, url(from + i))),
+      );
+      let ok = 0;
+      while (ok < results.length && Array.isArray(results[ok]?.items)) {
+        for (const v of results[ok].items) if (!entry.items.has(v.id)) entry.items.set(v.id, v);
+        ok += 1;
+      }
+      entry.loaded = Math.min(entry.pages, from + ok - 1);
+      if (!ok) break;
+      if (entry.loaded >= entry.pages) entry.full = true;
+      entry.at = Date.now();
+    }
+    return entry;
+  };
+  const job = entry.pending.then(run, run);
+  entry.pending = job.catch(() => {});
+  return job;
+}
+
+/**
+ * 短剧 / 漫剧列表：接口拿详情池，官网页面拿顺序。
+ * 官网这三档的 SSR 顺序与接口 sort=new / 默认 / sort=random 都对不上（首屏是运营编排），
+ * 只有页面本身是准确来源。
+ */
+async function channelPage(ctx, cate, sub, page, size) {
+  const need = page * size;
+  const [order] = await Promise.all([officialChannelOrder(cate, sub, need).catch(() => [])]);
+  const pool = await channelPoolEnsure(ctx, cate, order.slice(0, need));
+  const list = applyOfficialOrder([...pool.items.values()], order);
+  const start = (page - 1) * size;
+  // total 用接口总数：池还在按需补页时也不会让前端分页条忽大忽小
+  const total = Math.max(list.length, pool.total);
+  return {
+    items: list.slice(start, start + size),
+    pagination: { page, size, total, pages: Math.max(1, Math.ceil(total / size)) },
+  };
+}
+
+/**
  * 频道 → 上游列表路由（声明式）：官网新增频道不用改代码，自动落到默认的
  * `/api/videos/category/{cate}`；只有接口形态特殊的频道才需要加一行。
  */
 const CATEGORY_ROUTES = {
   // 官网 /original/ 独立页：官方 is_original 过滤器（子分类在本地按漫剧集合切分）
   original: { path: "/api/videos?is_original=1", splitOriginal: true },
-  // 官网 /newest 独立页：全站按上架时间倒序（官方排序路由 new）
-  new: { path: "/api/videos?sort=new" },
-  "ai-duanju": { path: "/api/videos/category/ai-duanju", subSort: true },
-  "ai-manju": { path: "/api/videos/category/ai-manju", subSort: true },
+  // 官网 /newest 独立页：单档整页列表，顺序也来自页面本身
+  new: { path: "/api/videos?sort=new", channelPool: true },
+  // 官网短剧/漫剧：一个页面同时渲染 latest/hot/random 三个面板
+  "ai-duanju": { path: "/api/videos/category/ai-duanju", channelPool: true },
+  "ai-manju": { path: "/api/videos/category/ai-manju", channelPool: true },
   // 官网老版「长视频」频道：独立列表接口，结构同 items + pagination
   long: { path: "/api/videos/long" },
 };
 
-/** 频道内子分类 → 排序参数：最近更新/最新上架 = new，精选推荐 = random，当前热播 = 官方默认 */
+/** 频道内子分类 → 排序参数（仅作官网抓取失败时的兜底）：最近更新 = new，精选推荐 = random */
 const SUB_SORT = { new: "&sort=new", random: "&sort=random" };
 
 export async function api_category(args, ctx) {
@@ -523,7 +922,15 @@ export async function api_category(args, ctx) {
   if (spec.splitOriginal) {
     return originalPage(ctx, sub || "all", page, size);
   }
-  const extra = spec.subSort ? SUB_SORT[sub] || "" : "";
+  // 短剧/漫剧三档 + 新剧：顺序只能从官网页面抓
+  if (spec.channelPool) {
+    try {
+      return await channelPage(ctx, cate, sub || (cate === "new" ? "new" : "hot"), page, size);
+    } catch {
+      /* 官网改版 / 网络失败：退回接口排序，至少保证有内容 */
+    }
+  }
+  const extra = SUB_SORT[sub] || "";
   const joiner = spec.path.includes("?") ? "&" : "?";
   return apiGet(ctx, `${spec.path}${joiner}page=${page}&size=${size}${extra}`);
 }
@@ -536,9 +943,68 @@ export async function api_categories() {
   }
 }
 
+/* ───────────────────────── 排行榜 ───────────────────────── */
+
+const RANK_TTL = 5 * 60 * 1000;
+const rankCache = new Map();
+
+function textOfClass(block, cls) {
+  const m = new RegExp(`class="${cls}"[^>]*>([^<]*)<`).exec(block);
+  return m ? m[1].trim() : "";
+}
+
+/**
+ * 官网 `/ranks/{hot|recommend|potential}/` 的 SSR 榜单。
+ *
+ * 热播榜是两套数据：接口 `/api/ranks/hot` 只按「热力指数」给 20 条，
+ * 页面按「实时热度」排且集合都不同 —— 要跟官网一致只能以页面为准。
+ * 页面里每条自带标题/封面/标签/评分/指数，不需要再逐条查详情。
+ */
+function parseRankPage(html) {
+  const start = html.indexOf('<div class="hg-rank-list"');
+  if (start < 0) return [];
+  const items = [];
+  for (const block of html.slice(start).split('<div class="hg-rank-item"').slice(1)) {
+    const id = Number(/data-track-id="(\d+)"/.exec(block)?.[1]);
+    if (!id) continue;
+    const epText = textOfClass(block, "hg-rank-item__ep");
+    const tagsSeg = /class="hg-rank-item__tags"[^>]*>([\s\S]*?)<\/div>/.exec(block)?.[1] || "";
+    const scoreSeg = /class="hg-rank-item__score"[^>]*>([\s\S]*?)<\/span>/.exec(block)?.[1] || "";
+    items.push({
+      rank: items.length + 1,
+      video_id: id,
+      title: /data-track-title="([^"]*)"/.exec(block)?.[1] || "",
+      cover: /data-src="([^"]+)"/.exec(block)?.[1] || "",
+      cate_name: /data-track-type-name="([^"]*)"/.exec(block)?.[1] || "",
+      tags: [...tagsSeg.matchAll(/<a href="\/tag\/[^"]*">([^<]+)<\/a>/g)].map((m) => m[1].trim()).filter(Boolean),
+      score: Number(/([\d.]+)\s*分/.exec(scoreSeg)?.[1]) || 0,
+      metric_label: textOfClass(block, "hg-rank-item__heat-label"),
+      metric_value: countFromText(textOfClass(block, "hg-rank-item__heat-value")),
+      episode_count: Number(/(\d+)\s*集/.exec(epText)?.[1]) || 0,
+      is_finished: /全\s*\d+\s*集/.test(epText),
+    });
+  }
+  return items;
+}
+
 export async function api_rank(args, ctx) {
   const kind = ["recommend", "potential"].includes(String(args?.kind)) ? String(args.kind) : "hot";
-  return apiGet(ctx, `/api/ranks/${kind}`);
+  const key = `${net.base()}|${kind}`;
+  const hit = rankCache.get(key);
+  if (hit && Date.now() - hit.at < RANK_TTL) return hit.data;
+
+  try {
+    const res = await net.get(`${net.base()}/ranks/${kind}/`, 20_000, "text/html");
+    if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+    const items = parseRankPage(res.body.toString("utf8"));
+    if (!items.length) throw new Error("榜单页没有可解析的条目");
+    const data = { type: kind, items };
+    rankCache.set(key, { at: Date.now(), data });
+    return data;
+  } catch {
+    // 官网改版 / 网络失败：退回接口原始榜单，至少不是空的
+    return apiGet(ctx, `/api/ranks/${kind}`);
+  }
 }
 
 export async function api_search(args, ctx) {

@@ -202,9 +202,9 @@ export default function Search({ active, wide }: { active: boolean; wide: boolea
 /* ================= 排行榜 ================= */
 /* 三个榜单与官网一致：热播榜 / 推荐榜 / 飙升榜（/ranks/hot|recommend|potential） */
 const RANK_TABS = [
-  { k: "hot", label: "热播榜", desc: "按热力指数排序" },
+  { k: "hot", label: "热播榜", desc: "按实时热度排序" },
   { k: "recommend", label: "推荐榜", desc: "按推荐指数排序" },
-  { k: "potential", label: "飙升榜", desc: "按潜力指数排序" },
+  { k: "potential", label: "飙升榜", desc: "按飙升指数排序" },
 ] as const;
 
 export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
