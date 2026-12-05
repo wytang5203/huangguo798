@@ -85,8 +85,12 @@ cp -R "$DIST"/. "$APP/assets"/
 test -f "$APP/assets/index.html"
 echo "[assets] $(find "$APP/assets" -type f | wc -l) files -> $APP/assets"
 
-cp -R "$APP" "$PACKAGE_DIR/Payload/"
+# 必须 -L：Xcode 的 CpResource 把 .app/assets 做成了指向 gen/apple/assets 的符号链接，
+# 直接 zip 只会存下链接本身，ipa 里就没有 index.html（空的）。
+cp -RL "$APP" "$PACKAGE_DIR/Payload/"
+test -f "$PACKAGE_DIR/Payload/$(basename "$APP")/assets/index.html"
 IPA="$ROOT/artifacts/HGhub_${VERSION}_ios.ipa"
+rm -f "$IPA"
 (cd "$PACKAGE_DIR" && zip -qr "$IPA" Payload)
 unzip -tq "$IPA"
 
