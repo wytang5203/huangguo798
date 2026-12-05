@@ -100,7 +100,10 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
-    host: host || false,
+    // 默认绑 IPv4 回环：部分 Windows 环境没有可用的 IPv6 ::1，
+    // Vite 默认的 localhost(::1) 会导致前端页面完全打不开。
+    // 移动端真机调试时仍可用 TAURI_DEV_HOST 指定局域网地址。
+    host: host || "127.0.0.1",
     hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
     watch: { ignored: ["**/src-tauri/**"] },
     // 开发模式：业务 RPC 与媒体代理转给 node server/src/index.mjs

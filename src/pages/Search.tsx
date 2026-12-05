@@ -57,6 +57,50 @@ export default function Search({ active, wide }: { active: boolean; wide: boolea
     run(k, 1);
   };
 
+  /* 为你推荐：复用首页推荐流（api_feed = 官方 /api/feed/recommend）。
+     官方推荐序列是固定顺序（连查多次前 5 条一致），固定取第 1 页会「每次打开都一样」，
+     所以在推荐前几页里随机取一页作起点；「换一批」重新抽。 */
+  const [recs, setRecs] = useState<VideoCard[]>([]);
+  const [recLoading, setRecLoading] = useState(false);
+  const [recErr, setRecErr] = useState<string | null>(null);
+  const recSeq = useRef(0);
+  const recLoaded = useRef(false);
+
+  const loadRecs = async () => {
+    const seq = ++recSeq.current;
+    setRecLoading(true);
+    try {
+      const target = 1 + Math.floor(Math.random() * 6);
+      const res = await api.feed(target, 12);
+      if (seq !== recSeq.current) return;
+      // 清洗：缺 id / 重复 id 会让 Masonry 的 key 冲突，复用同一个格子
+      const seen = new Set<number>();
+      const list: VideoCard[] = [];
+      for (const v of res?.items || []) {
+        const id = Number(v?.id);
+        if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+        seen.add(id);
+        list.push({ ...v, id });
+      }
+      setRecs(list);
+      setRecErr(list.length ? null : "推荐暂时没拉到内容，点「换一批」再试试");
+    } catch (e) {
+      if (seq !== recSeq.current) return;
+      setRecs([]);
+      setRecErr((e as Error).message || "推荐加载失败，点「换一批」重试");
+    } finally {
+      if (seq === recSeq.current) setRecLoading(false);
+    }
+  };
+
+  // 搜索页常驻挂载，只在第一次切进来时拉一批，之后由「换一批」控制
+  useEffect(() => {
+    if (!active || recLoaded.current) return;
+    recLoaded.current = true;
+    void loadRecs();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+
   const querying = submitted.length > 0;
 
   return (
@@ -108,12 +152,26 @@ export default function Search({ active, wide }: { active: boolean; wide: boolea
 
             <div className="flex items-center justify-between mt-6 mb-2.5">
               <span className="text-[13px] font-bold text-on">为你推荐</span>
-              <button onClick={() => submit(HOT_TAGS[Math.floor(Math.random() * HOT_TAGS.length)])}
-                className="flex items-center gap-1 text-[11.5px] text-mut pressable"><IRefresh size={13} />换一批</button>
+              <button onClick={() => void loadRecs()} disabled={recLoading}
+                className="flex items-center gap-1 text-[11.5px] text-mut pressable disabled:opacity-40">
+                <IRefresh size={13} />换一批
+              </button>
             </div>
-            <p className="text-[11.5px] text-dim leading-relaxed">
-              输入关键词后按回车搜索，也可以点上面的题材直接看片单。
-            </p>
+            {recLoading && !recs.length ? (
+              <div className="flex justify-center py-10"><div className="w-7 h-7 spinner" /></div>
+            ) : recs.length ? (
+              <Masonry videos={recs} wide={wide}
+                onOpen={(v) => push({
+                  kind: "feed",
+                  videoIds: recs.map((x) => x.id),
+                  index: recs.findIndex((x) => x.id === v.id),
+                  title: "为你推荐",
+                })} />
+            ) : (
+              <p className="text-[11.5px] text-dim leading-relaxed">
+                {recErr || "输入关键词后按回车搜索，也可以点上面的题材直接看片单。"}
+              </p>
+            )}
           </>
         ) : (
           <>
@@ -142,10 +200,11 @@ export default function Search({ active, wide }: { active: boolean; wide: boolea
 }
 
 /* ================= 排行榜 ================= */
+/* 三个榜单与官网一致：热播榜 / 推荐榜 / 飙升榜（/ranks/hot|recommend|potential） */
 const RANK_TABS = [
   { k: "hot", label: "热播榜", desc: "按热力指数排序" },
-  { k: "recommend", label: "推荐榜", desc: "按推荐值排序" },
-  { k: "potential", label: "潜力榜", desc: "按潜力值排序" },
+  { k: "recommend", label: "推荐榜", desc: "按推荐指数排序" },
+  { k: "potential", label: "飙升榜", desc: "按潜力指数排序" },
 ] as const;
 
 export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }) {
@@ -179,7 +238,7 @@ export function RankPage({ onBack, wide }: { onBack: () => void; wide: boolean }
                 <span className="w-9 h-9 rounded-(--r-sm) bg-pc text-on-pc flex items-center justify-center"><ITrophy size={20} /></span>
                 <span className="text-[24px] font-bold tracking-wide text-on">HG 热榜</span>
               </div>
-              <div className="text-[11px] text-mut mt-1">{meta.desc} · 每 10 分钟更新</div>
+              <div className="text-[11px] text-mut mt-1">{meta.desc} · 官方榜单</div>
             </div>
           </div>
           <div className="flex bg-s3 rounded-(--r-ctl) p-1 mt-3">

@@ -155,6 +155,33 @@ let seq = 0;
  *  统一值：桌面端也走这条链路（无代理时同样打不开默认主站），保持一致。 */
 const LINE_GATE_MS = 15000;
 
+/** 首次（或缓存过期）启动时，门闸最多等多久探测结果就先放行首屏；
+ *  超时后探测继续在后台跑，探到坏线路再切线路并由首页自动重载。 */
+const LINE_GATE_FAST_MS = 1200;
+
+/** 线路可用性缓存：同一条线路在 TTL 内不再重复探测，首屏可立刻发请求。
+ *  缓存按 base 存储，切线路后 base 变了自然失效，不需要额外清理。 */
+const LINE_OK_KEY = "hghub_line_ok";
+const LINE_OK_TTL_MS = 5 * 60_000;
+
+function readLineOk(): { base: string; at: number } | null {
+  try {
+    const raw = localStorage.getItem(LINE_OK_KEY);
+    if (!raw) return null;
+    const v = JSON.parse(raw) as { base?: unknown; at?: unknown };
+    if (typeof v?.base !== "string" || !v.base || typeof v.at !== "number") return null;
+    return { base: v.base, at: v.at };
+  } catch { return null; }
+}
+
+function writeLineOk(base: string) {
+  try { localStorage.setItem(LINE_OK_KEY, JSON.stringify({ base, at: Date.now() })); } catch { /* ignore */ }
+}
+
+function clearLineOk() {
+  try { localStorage.removeItem(LINE_OK_KEY); } catch { /* ignore */ }
+}
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [p, setP] = useState<Persist>(loadPersist);
   const [theme, setThemeState] = useState<Theme>(readTheme);
@@ -220,36 +247,79 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   /* 启动门闸（全平台一致）：默认线路 `hgai10.com` 国内可直连，但线路可能临时失效。
      首屏若直接对它发请求，会一直等到网络层超时（20s × 重试），表现为「转圈十几秒甚至更久」。
      流程：
-     1) 先探当前线路（lineState → lineProbe）：通 → 直接放行。
+     1) 先探当前线路（lineState → lineProbe）：通 → 直接放行并记下「这条线路 5 分钟内可用」。
         这一步很关键：线路本来就能通时，不该为了"取最新网址"
         把线路切走再清 session（会无谓地把已登录用户踢下线）。
      2) 当前线路不通 → 「获取最新网址」（hgai10.com → 国内可直连线路）并自动切换。
+
+     与首屏并行（A+B）：
+     - 缓存命中（同一线路 TTL 内探测过且可用）→ 立刻放行，探测改到后台跑，
+       首屏请求与探测同时进行；万一缓存的线路刚失效，后台探到后照样换线并重载首页。
+     - 无缓存 → 门闸最多等 LINE_GATE_FAST_MS 就先放行首屏，探测继续在后台完成，
+       不做「探测完才发首页请求」的串行等待。
      兜底：无论探测成败，最多等 LINE_GATE_MS 就放行，绝不把首屏永久卡住。 */
   useEffect(() => {
     let alive = true;
     const release = () => { if (alive) setLineReady(true); };
-    const timer = window.setTimeout(release, LINE_GATE_MS);
-    void (async () => {
-      let currentOk = false;
+    const hardTimer = window.setTimeout(release, LINE_GATE_MS);
+
+    /** 探测一条线路并写/清缓存 */
+    const probeBase = async (base: string) => {
+      if (!base) return false;
       try {
-        const st = await api.lineState();
-        if (st && st.base) {
-          const probes = await api.lineProbe([st.base]);
-          currentOk = !!(probes && probes[0] && probes[0].ok);
-        }
-      } catch { /* 探测失败按"线路不通"处理，继续走获取最新网址 */ }
+        const probes = await api.lineProbe([base]);
+        const ok = !!(probes && probes[0] && probes[0].ok);
+        if (ok) writeLineOk(base); else clearLineOk();
+        return ok;
+      } catch {
+        clearLineOk();
+        return false;
+      }
+    };
+
+    /** 「获取最新网址」自愈：切到可用线路后让首页/列表按新线路重载 */
+    const heal = async () => {
       try {
-        if (!currentOk) {
-          const res = await api.lineRefresh();
-          if (alive && res.switched) {
-            setUser(null);       // 跨站点需重新登录
-            bumpLineVersion();   // 触发首页/列表按新线路重载
-          }
+        const res = await api.lineRefresh();
+        if (alive && res.switched) {
+          setUser(null);       // 跨站点需重新登录
+          bumpLineVersion();   // 触发首页/列表按新线路重载
         }
       } catch { /* 切不到就保持原线路，交给首页失败自愈兜底 */ }
-      finally { window.clearTimeout(timer); release(); }
+    };
+
+    void (async () => {
+      let base = "";
+      try {
+        const st = await api.lineState();
+        base = (st && st.base) || "";
+      } catch { /* 读不到当前线路就按「无缓存」处理 */ }
+
+      const cached = readLineOk();
+      const fresh = !!cached && base !== "" && cached.base === base
+        && Date.now() - cached.at < LINE_OK_TTL_MS;
+
+      if (fresh) {
+        /* A：这条线路 5 分钟内已验证可用 → 首屏立刻放行，探测转到后台与首页请求并行 */
+        window.clearTimeout(hardTimer);
+        release();
+        if (!(await probeBase(base))) await heal();
+        return;
+      }
+
+      /* B：无可用缓存 → 只等一小会儿就让首屏先动起来，探测不阻塞首屏 */
+      const grace = window.setTimeout(release, LINE_GATE_FAST_MS);
+      const ok = await probeBase(base);
+      window.clearTimeout(grace);
+      if (!ok) await heal();
+      window.clearTimeout(hardTimer);
+      release();
     })();
-    return () => { alive = false; window.clearTimeout(timer); };
+
+    return () => {
+      alive = false;
+      window.clearTimeout(hardTimer);
+    };
   }, [bumpLineVersion]);
 
   const toast = useCallback((msg: string, icon?: Toast["icon"]) => {

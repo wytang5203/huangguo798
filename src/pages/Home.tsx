@@ -62,9 +62,13 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
     setLoading(true);
     setError("");
     try {
+      /* 首屏在推荐流前 4 页里随机取一页作为起点：官方推荐序列是固定顺序
+         （连续 4 次请求首 5 条完全一致），固定取第 1 页就会「每次启动一模一样」。
+         翻页仍按 page+1 继续，随机只影响起点，不破坏推荐排序。 */
+      const target = reset ? 1 + Math.floor(Math.random() * 4) : p;
       /* 不加 UI 侧超时：网络层本身每次请求 20s 超时、失败自动重试 3 次，
          线路通时 1~3s 就返回，线路不通时也会自己抛错走到下面的 catch。 */
-      const res = await api.feed(p, 10);
+      const res = await api.feed(target, 10);
       if (seq !== seqRef.current) return;
       /* 清洗：id 必须是正整数且本页内不重复。
          缺 id / 重复 id 会让 Feed 的 `key={vid}` 冲突，React 会复用同一个 section，
@@ -82,8 +86,8 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
         const seen = new Set(base.map((x) => x.id));
         return [...base, ...list.filter((x) => !seen.has(x.id))];
       });
-      setPage(p);
-      if (!list.length || (res?.pagination && p >= res.pagination.pages)) {
+      setPage(target);
+      if (!list.length || (res?.pagination && target >= res.pagination.pages)) {
         doneRef.current = true;
         setDone(true);
       }
@@ -118,7 +122,9 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
      门闸期间若已切过线路（lineVersion > 0），首次加载交给下面的换线路 effect。 */
   useEffect(() => {
     if (!lineReady || lineVersion !== 0 || itemsRef.current.length) return;
-    void load(1);
+    /* 首次加载必须带 reset=true：只有 reset 分支才会在推荐流前 4 页里随机取起点，
+       传 load(1) 会永远命中第 1 页 → 每次刷新首页一模一样。 */
+    void load(1, true);
   }, [lineReady, lineVersion, load]);
   useEffect(() => {
     if (lineVersion === 0) return;

@@ -103,8 +103,9 @@ export const api = {
   me: () => call<User>("api_me"),
 
   feed: (page = 1, size = 20) => call<Paged<VideoCard>>("api_feed", { page, size }),
-  category: (cate: string, page = 1, size = 20) =>
-    call<Paged<VideoCard>>("api_category", { cate, page, size }),
+  /** sub = 频道内子分类（all/duanju/manju/new/hot/random），见 server commands.mjs CHANNEL_TABS */
+  category: (cate: string, page = 1, size = 20, sub = "") =>
+    call<Paged<VideoCard>>("api_category", { cate, page, size, sub }),
   /** 视频分类清单：官网导航动态解析，失败回退内置兜底（见 Rust lines::public_categories） */
   categories: () => call<{ source: string; items: CategoryItem[] }>("api_categories"),
   rank: (kind: "hot" | "recommend" | "potential") =>

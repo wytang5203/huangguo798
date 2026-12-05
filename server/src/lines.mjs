@@ -294,12 +294,24 @@ export async function probe(urls) {
 
 /* ───────────────────────── 频道（分类） ───────────────────────── */
 
+/** 频道顺序以官网导航为准：原创 → 新剧 → 短剧 → 漫剧。
+ *  ai-mogai / ai-huanlian 官网已下线，不再展示；原创 / 新剧 是官网独立页面
+ *  （`/original/`、`/newest`），官方分类接口不返回，需要单独补齐。 */
 export const FALLBACK_CATEGORIES = [
-  ["ai-duanju", "AI短剧", "高能反转 · 一口气看完"],
-  ["ai-manju", "AI漫剧", "国创漫剧 · 每周更新"],
-  ["original", "黄果原创", "原创短剧 · 持续上新"],
-  ["topics", "专题", "精选专题 · 每日更新"],
+  ["original", "黄果原创", "官方自制 · 每日上新"],
+  ["new", "新剧", "最近上新 · 每日上新"],
+  ["ai-duanju", "短剧", "AI 短剧 · 每周上新"],
+  ["ai-manju", "漫剧", "AI 漫剧 · 每周上新"],
 ];
+
+/** 官网已下线（接口仍返回、列表为空）→ 不再展示 */
+const HIDDEN_CATES = new Set(["ai-huanlian", "ai-mogai"]);
+
+/** 按 FALLBACK_CATEGORIES 的顺序排；未知频道排在最后 */
+function cateRank(cate) {
+  const i = FALLBACK_CATEGORIES.findIndex(([c]) => c === cate);
+  return i < 0 ? FALLBACK_CATEGORIES.length : i;
+}
 
 export function fallbackCategories() {
   return {
@@ -308,11 +320,143 @@ export function fallbackCategories() {
   };
 }
 
+/** 官网独立页面频道：不在分类接口里，靠页面是否存在判定（官网删了就自动消失）。 */
+const STANDALONE = ["original", "new"];
+
+/** 频道名称/描述的远端覆盖：改文案不必重新发版；拿不到就回退内置文案。 */
+const CATE_META_URL =
+  process.env.HGHUB_CATE_META_URL ||
+  "https://raw.githubusercontent.com/wytang5203/huangguo798/main/server/categories.json";
+const CATE_META_TTL = 6 * 60 * 60 * 1000;
+let cateMeta = { at: 0, map: {} };
+let cateMetaInflight = null;
+
+/** 后台刷新远端文案（不阻塞分类接口，首次仍用本地文案）。 */
+function refreshCateMeta() {
+  if (cateMetaInflight) return;
+  if (cateMeta.at && Date.now() - cateMeta.at < CATE_META_TTL) return;
+  cateMetaInflight = (async () => {
+    const map = {};
+    try {
+      const v = JSON.parse(await getText(CATE_META_URL));
+      for (const it of Array.isArray(v?.items) ? v.items : []) {
+        const cate = String(it?.cate ?? "").trim();
+        if (!cate) continue;
+        map[cate] = { name: String(it?.name ?? "").trim(), desc: String(it?.desc ?? "").trim() };
+      }
+      cateMeta = { at: Date.now(), map };
+    } catch {
+      // 远端不可用：本地文案继续兜底，隔 10 分钟再试
+      cateMeta = { at: Date.now() - CATE_META_TTL + 10 * 60 * 1000, map: cateMeta.map };
+    } finally {
+      cateMetaInflight = null;
+    }
+  })();
+}
+
+/**
+ * 该频道当下是否还能用：一律看同源列表首条（独立页也走查询接口）。
+ * 与客户端 lines.rs 的 `cate_alive` 完全一致：官网删了栏目、或栏目空了，都自动隐藏。
+ */
+async function cateAlive(cate) {
+  try {
+    const path =
+      cate === "original"
+        ? "/api/videos?is_original=1&page=1&size=1"
+        : cate === "new"
+          ? "/api/videos?sort=new&page=1&size=1"
+          : `/api/videos/category/${cate}?page=1&size=1`;
+    const v = await edge(base(), "GET", path, null, null);
+    return Array.isArray(v?.items) && v.items.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 视频分类清单（官网动态驱动，不依赖本地写死的频道表）：
+ * 1) 首页导航 `hg-home-nav-list` 的 `data-nav-route`：官网实际展示的频道（含原创）；
+ * 2) 官方分类接口 `/api/site/categories/video`：补名称/排序，也能发现导航未列的频道；
+ * 3) 独立页白名单（`/original/`、`/newest`）：接口与导航都不列，但有页面；
+ * 4) 合并后逐条探活，只保留真能打开列表的频道。
+ * 全部失败才由调用方回退 FALLBACK_CATEGORIES。
+ */
+async function categoriesDynamic() {
+  const [htmlRes, apiRes] = await Promise.allSettled([
+    getText(base()),
+    edge(base(), "GET", "/api/site/categories/video", null, null),
+  ]);
+
+  const found = new Map();
+  if (htmlRes.status === "fulfilled") {
+    for (const it of parseNavChannels(htmlRes.value)) {
+      if (!HIDDEN_CATES.has(it.cate) && !found.has(it.cate)) {
+        found.set(it.cate, { cate: it.cate, name: it.name, sort: 0 });
+      }
+    }
+  }
+  if (apiRes.status === "fulfilled") {
+    const raw = Array.isArray(apiRes.value?.items) ? apiRes.value.items : [];
+    for (const it of raw) {
+      const cate = String(it?.route ?? "").trim();
+      const name = String(it?.name ?? "").trim();
+      if (!cate || !name || HIDDEN_CATES.has(cate)) continue;
+      const prev = found.get(cate);
+      // 导航里的名字才是官网展示名，优先保留；接口只补排序权重
+      found.set(cate, { cate, name: prev?.name || name, sort: Number(it?.sort) || prev?.sort || 0 });
+    }
+  }
+  for (const cate of STANDALONE) {
+    if (found.has(cate)) continue;
+    const local = FALLBACK_CATEGORIES.find(([c]) => c === cate);
+    if (local) found.set(cate, { cate, name: local[1], sort: 0 });
+  }
+  if (!found.size) throw new Error("官网导航与分类接口都没有返回频道");
+
+  const candidates = [...found.values()];
+  const checks = await Promise.all(candidates.map((c) => cateAlive(c.cate)));
+  refreshCateMeta();
+  const meta = cateMeta.map;
+  const items = candidates
+    .filter((_, i) => checks[i])
+    .map(({ cate, name, sort }) => {
+      const local = FALLBACK_CATEGORIES.find(([c]) => c === cate);
+      return {
+        cate,
+        // 名称翻译按「远端覆盖 → 本地定稿 → 官网展示名」：已知频道的文案不被官网措辞改掉，
+        // 官网新增的未知频道则直接沿用官网名，零配置也能显示。
+        name: meta[cate]?.name || local?.[1] || name,
+        desc: meta[cate]?.desc || local?.[2] || "",
+        sort,
+      };
+    })
+    // 排序只影响展示顺序；未知频道排最后，按官网 sort 降序
+    .sort((a, b) => cateRank(a.cate) - cateRank(b.cate) || b.sort - a.sort);
+  if (!items.length) throw new Error("官网频道全部探活失败");
+
+  return {
+    source: htmlRes.status === "fulfilled" ? "site-nav+api" : "site-api",
+    items: items.map(({ cate, name, desc }) => ({ cate, name, desc })),
+  };
+}
+
+/** 分类清单缓存 5 分钟：探活要发多个请求，别每次进分类页都打一遍官网。缓存按线路隔离。 */
+const CATEGORIES_TTL = 5 * 60 * 1000;
+let categoriesCache = { at: 0, base: "", value: null };
+
+/** 分类清单入口；失败抛错，由调用方回退内置兜底。 */
 export async function publicCategories() {
-  const html = await getText(base());
-  const items = parseNavChannels(html);
-  if (!items.length) throw new Error("官网导航里没有可识别的视频分类");
-  return { source: "site-nav", items };
+  const origin = base();
+  if (
+    categoriesCache.value &&
+    categoriesCache.base === origin &&
+    Date.now() - categoriesCache.at < CATEGORIES_TTL
+  ) {
+    return categoriesCache.value;
+  }
+  const value = await categoriesDynamic();
+  categoriesCache = { at: Date.now(), base: origin, value };
+  return value;
 }
 
 function parseNavChannels(html) {

@@ -10,6 +10,7 @@
 //! `huangguoai.ai` 已降级为静态导航页。
 
 use serde_json::{json, Value};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// 固定线路：写死在客户端里，不依赖任何外部页面。
@@ -354,32 +355,309 @@ pub async fn refresh() -> Value {
 
 /* ───────────────────────── 频道（分类）列表 ───────────────────────── */
 
-/// 内置兜底频道：官网抓不到 / 解析失败时用它，保证分类页不空。
-/// 与官网当前导航（2026-11-28）一致：`original` / `ai-duanju` / `ai-manju` / `topics`。
+/// 内置兜底频道：顺序以官网导航为准（原创 → 新剧 → 短剧 → 漫剧），
+/// 官方分类接口取不到时用它，保证分类页不空。`ai-mogai` / `ai-huanlian`
+/// 官网已下线，不再出现。
 pub const FALLBACK_CATEGORIES: [(&str, &str, &str); 4] = [
-    ("ai-duanju", "AI短剧", "高能反转 · 一口气看完"),
-    ("ai-manju", "AI漫剧", "国创漫剧 · 每周更新"),
-    ("original", "黄果原创", "原创短剧 · 持续上新"),
-    ("topics", "专题", "精选专题 · 每日更新"),
+    ("original", "黄果原创", "官方自制 · 每日上新"),
+    ("new", "新剧", "最近上新 · 每日上新"),
+    ("ai-duanju", "短剧", "AI 短剧 · 每周上新"),
+    ("ai-manju", "漫剧", "AI 漫剧 · 每周上新"),
 ];
 
-/// 从当前线路官网首页的「频道导航」解析出视频分类清单。
-///
-/// 官网把频道写死在导航栏（`id="hg-home-nav-list"` 里的一组
-/// `<a data-nav-key="video_..." data-nav-route="slug" href="/slug/">名称</a>`），
-/// 客户端没有「分类清单」接口，只能靠抓官网 —— 这就是「改代码要跟官方同步」
-/// 的根治路径：官网增删频道，这里自动跟着变，不用发版。
-///
-/// 判据：`data-nav-key` 以 `video_` 开头的才是视频分类（天然排除 榜单 / 博客 /
-/// 最新网址 / APP 等其它导航项）。`cate` 优先取 `data-nav-route`（无则用 href
-/// 去掉首尾斜杠），`name` 取 `<a>` 文本。
-pub async fn public_categories() -> Result<Value, String> {
-    let html = get_text(&crate::net::base()).await?;
-    let items = parse_nav_channels(&html);
-    if items.is_empty() {
-        return Err("官网导航里没有可识别的视频分类".to_string());
+/// 官网已下线（接口仍返回、列表为空）→ 不再展示
+const HIDDEN_CATES: [&str; 2] = ["ai-huanlian", "ai-mogai"];
+
+/// 分类清单缓存 5 分钟：探活要发多个请求，别每次进分类页都打一遍官网。缓存按线路隔离。
+const CATEGORIES_TTL: Duration = Duration::from_secs(5 * 60);
+
+static CATEGORIES_CACHE: LazyLock<Mutex<Option<(String, Instant, Value)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// 频道名称/描述的远端覆盖（与 Web 端同一份文件）：改文案不必重新发版；
+/// 拿不到就回退内置定稿文案，不影响可用性。
+const CATE_META_URL: &str =
+    "https://raw.githubusercontent.com/wytang5203/huangguo798/main/server/categories.json";
+const CATE_META_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// 远端不可用时的重试间隔（本地文案继续兜底）
+const CATE_META_RETRY: Duration = Duration::from_secs(10 * 60);
+
+/// 远端文案缓存：`next_at` 是下一次允许刷新的时间点（成功后 6 小时，失败后 10 分钟）。
+struct CateMeta {
+    next_at: Option<Instant>,
+    /// cate -> (name, desc)
+    map: std::collections::HashMap<String, (String, String)>,
+}
+
+static CATE_META: LazyLock<Mutex<CateMeta>> = LazyLock::new(|| {
+    Mutex::new(CateMeta {
+        next_at: None,
+        map: std::collections::HashMap::new(),
+    })
+});
+static CATE_META_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 读远端文案（没有就 None，调用方继续用本地定稿）。
+fn meta_of(cate: &str) -> Option<(String, String)> {
+    let g = CATE_META.lock().ok()?;
+    g.map.get(cate).cloned().filter(|(n, _)| !n.is_empty())
+}
+
+/// 后台刷新远端文案，不阻塞分类接口（首次仍用本地定稿文案）。
+fn refresh_cate_meta() {
+    use std::sync::atomic::Ordering;
+    {
+        let Ok(g) = CATE_META.lock() else { return };
+        if g.next_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
     }
-    Ok(json!({ "source": "site-nav", "items": items }))
+    if CATE_META_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        let parsed = match get_text(CATE_META_URL).await {
+            Ok(text) => serde_json::from_str::<Value>(&text).ok(),
+            Err(_) => None,
+        };
+        let mut map = std::collections::HashMap::new();
+        if let Some(v) = parsed.as_ref() {
+            for it in v
+                .get("items")
+                .and_then(|i| i.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                let cate = it
+                    .get("cate")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if cate.is_empty() {
+                    continue;
+                }
+                let name = it
+                    .get("name")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let desc = it
+                    .get("desc")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                map.insert(cate, (name, desc));
+            }
+        }
+        if let Ok(mut g) = CATE_META.lock() {
+            // 拉到就用新文案；失败保留旧的，隔 10 分钟再试
+            if parsed.is_some() {
+                g.map = map;
+                g.next_at = Some(Instant::now() + CATE_META_TTL);
+            } else {
+                g.next_at = Some(Instant::now() + CATE_META_RETRY);
+            }
+        }
+        CATE_META_BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+/// 频道探活：独立页看同源列表首条是否还有内容，分类频道看分类列表首条。
+async fn cate_alive(cate: &str) -> bool {
+    let origin = crate::net::base();
+    let path = match cate {
+        "original" => "/api/videos?is_original=1&page=1&size=1".to_string(),
+        "new" => "/api/videos?sort=new&page=1&size=1".to_string(),
+        other => format!("/api/videos/category/{other}?page=1&size=1"),
+    };
+    match crate::net::edge(&origin, "GET", &path, None, None).await {
+        Ok(v) => v
+            .get("items")
+            .and_then(|i| i.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// 视频分类清单（官网动态驱动，不依赖本地写死的频道表）：
+/// 1) 首页导航 `data-nav-route`：官网实际展示的频道（含原创）；
+/// 2) 官方分类接口 `/api/site/categories/video`：补排序，也能发现导航未列的频道；
+/// 3) 独立页白名单（`/original/`、`/newest`）：接口与导航都不列，但有同源列表；
+/// 4) 合并后并发探活，只保留真能打开列表的频道。
+/// 全部失败由调用方用 [`fallback_categories`]。
+async fn categories_dynamic() -> Result<Value, String> {
+    let origin = crate::net::base();
+    // 导航与分类接口并发拉，少一次串行等待
+    let (nav_res, api_res) = tokio::join!(
+        get_text(&origin),
+        crate::net::edge(&origin, "GET", "/api/site/categories/video", None, None)
+    );
+    let nav = match nav_res {
+        Ok(html) => parse_nav_channels(&html),
+        Err(_) => Vec::new(),
+    };
+    let nav_ok = !nav.is_empty();
+    let api = api_res.ok();
+
+    // cate -> (官网展示名, 排序权重)
+    let mut found: Vec<(String, String, i64)> = Vec::new();
+    for it in nav {
+        let cate = it
+            .get("cate")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let name = it
+            .get("name")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if cate.is_empty() || name.is_empty() || HIDDEN_CATES.contains(&cate.as_str()) {
+            continue;
+        }
+        if !found.iter().any(|(c, _, _)| c.as_str() == cate) {
+            found.push((cate, name, 0));
+        }
+    }
+    if let Some(v) = api {
+        let items = v
+            .get("items")
+            .and_then(|i| i.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for it in items {
+            let cate = it
+                .get("route")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = it
+                .get("name")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let sort = it.get("sort").and_then(|s| s.as_i64()).unwrap_or(0);
+            if cate.is_empty() || name.is_empty() || HIDDEN_CATES.contains(&cate.as_str()) {
+                continue;
+            }
+            match found.iter_mut().find(|slot| slot.0.as_str() == cate) {
+                // 导航里的名字才是官网展示名；接口只补排序权重
+                Some(slot) => slot.2 = slot.2.max(sort),
+                None => found.push((cate, name, sort)),
+            }
+        }
+    }
+    // 独立页：官网删了就探活失败、自动消失，不再无条件补
+    for cate in ["original", "new"] {
+        if !found.iter().any(|(c, _, _)| c.as_str() == cate) {
+            let name = FALLBACK_CATEGORIES
+                .iter()
+                .find(|(c, _, _)| *c == cate)
+                .map(|(_, n, _)| *n)
+                .unwrap_or(cate);
+            found.push((cate.to_string(), name.to_string(), 0));
+        }
+    }
+    if found.is_empty() {
+        return Err("官网导航与分类接口都没有返回频道".to_string());
+    }
+
+    // 并发探活：串行逐条探会把进分类页的等待时间叠加成 N 倍
+    let mut probes = Vec::with_capacity(found.len());
+    for (cate, name, sort) in found {
+        let target = cate.clone();
+        probes.push((
+            cate,
+            name,
+            sort,
+            tokio::spawn(async move { cate_alive(&target).await }),
+        ));
+    }
+    refresh_cate_meta();
+
+    struct Row {
+        cate: String,
+        name: String,
+        desc: String,
+        sort: i64,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for (cate, name, sort, handle) in probes {
+        if !handle.await.unwrap_or(false) {
+            continue;
+        }
+        let local = FALLBACK_CATEGORIES.iter().find(|(c, _, _)| *c == cate);
+        let remote = meta_of(&cate);
+        rows.push(Row {
+            // 名称按「远端覆盖 → 本地定稿 → 官网展示名」：定稿文案不被官网措辞改掉，
+            // 官网新增的未知频道直接沿用官网名，零配置也能显示。
+            name: remote
+                .as_ref()
+                .map(|(n, _)| n.clone())
+                .or_else(|| local.map(|(_, n, _)| n.to_string()))
+                .unwrap_or(name),
+            desc: remote
+                .as_ref()
+                .map(|(_, d)| d.clone())
+                .filter(|d| !d.is_empty())
+                .or_else(|| local.map(|(_, _, d)| d.to_string()))
+                .unwrap_or_default(),
+            sort,
+            cate,
+        });
+    }
+    if rows.is_empty() {
+        return Err("官网频道全部探活失败".to_string());
+    }
+    // 排序只影响展示顺序：先按产品约定顺序，未知频道排最后；同序按官网 sort 降序
+    let rank = |cate: &str| {
+        FALLBACK_CATEGORIES
+            .iter()
+            .position(|(c, _, _)| *c == cate)
+            .unwrap_or(FALLBACK_CATEGORIES.len())
+    };
+    rows.sort_by(|a, b| {
+        rank(&a.cate)
+            .cmp(&rank(&b.cate))
+            .then(b.sort.cmp(&a.sort))
+    });
+    Ok(json!({
+        "source": if nav_ok { "site-nav+api" } else { "site-api" },
+        "items": rows
+            .into_iter()
+            .map(|r| json!({ "cate": r.cate, "name": r.name, "desc": r.desc }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// 分类清单入口：带 5 分钟缓存（按线路隔离），避免每次进分类页都探活一遍官网。
+/// 失败抛错，由调用方回退 [`fallback_categories`]。
+pub async fn public_categories() -> Result<Value, String> {
+    let origin = crate::net::base();
+    let cached = CATEGORIES_CACHE.lock().ok().and_then(|g| match g.as_ref() {
+        Some((cached_origin, at, value))
+            if *cached_origin == origin && at.elapsed() < CATEGORIES_TTL =>
+        {
+            Some(value.clone())
+        }
+        _ => None,
+    });
+    if let Some(v) = cached {
+        return Ok(v);
+    }
+    let value = categories_dynamic().await?;
+    if let Ok(mut g) = CATEGORIES_CACHE.lock() {
+        *g = Some((origin, Instant::now(), value.clone()));
+    }
+    Ok(value)
 }
 
 /// 内置兜底（当官网抓不到 / 解析不出时）。

@@ -1,0 +1,9 @@
+{
+  "_comment": "频道名称/描述的远端文案（Web 与 Win/Android/iOS 共用）。改这里并推送到 main 即可改文案，不必发版；拿不到时各端回退内置定稿。排序不生效，展示顺序由代码约定。",
+  "items": [
+    { "cate": "original", "name": "黄果原创", "desc": "官方自制 · 每日上新" },
+    { "cate": "new", "name": "新剧", "desc": "最近上新 · 每日上新" },
+    { "cate": "ai-duanju", "name": "短剧", "desc": "AI 短剧 · 每周上新" },
+    { "cate": "ai-manju", "name": "漫剧", "desc": "AI 漫剧 · 每周上新" }
+  ]
+}

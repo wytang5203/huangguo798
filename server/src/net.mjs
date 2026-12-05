@@ -93,6 +93,14 @@ export function setBase(url) {
   return next;
 }
 
+/**
+ * 换线后清掉与线路相关的进程内缓存（目前只有代理探测结果）。
+ * 连接不复用（Agent keepAlive:false），所以不需要额外的 socket 清理。
+ */
+export function clearSessions() {
+  systemProxyCache = { at: 0, value: null };
+}
+
 /* ───────────────────────── 地址策略 ───────────────────────── */
 
 const PRIVATE_V4 = [

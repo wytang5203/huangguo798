@@ -549,9 +549,131 @@ pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn api_feed(state: State<'_, Api>, page: u32, size: u32) -> Result<Value, String> {
+    // 首页固定用「推荐」流（与官方首页首屏同源）；接口异常或返回空列表时退回 /api/videos 默认排序。
+    let path = format!("/api/feed/recommend?page={page}&size={size}");
+    if let Ok(v) = state.get(&path).await {
+        let has_items = v
+            .get("items")
+            .and_then(|i| i.as_array())
+            .map_or(false, |a| !a.is_empty());
+        if has_items {
+            return Ok(v);
+        }
+    }
     state
         .get(&format!("/api/videos?page={page}&size={size}"))
         .await
+}
+
+/// 拉全量列表（原创池只有 300 多条，size=200 时最多 2 页）。
+async fn fetch_all_pages(state: &Api, path: &str) -> Result<Vec<Value>, String> {
+    let joiner = if path.contains('?') { "&" } else { "?" };
+    let first = state
+        .get(&format!("{path}{joiner}page=1&size=200"))
+        .await?;
+    let mut out: Vec<Value> = first
+        .get("items")
+        .and_then(|i| i.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let pages = first
+        .get("pagination")
+        .and_then(|p| p.get("pages"))
+        .and_then(|p| p.as_u64())
+        .unwrap_or(1)
+        .min(20);
+    for page in 2..=pages {
+        if let Ok(v) = state
+            .get(&format!("{path}{joiner}page={page}&size=200"))
+            .await
+        {
+            if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
+                out.extend(items.iter().cloned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 原创短剧 = is_original 且不属于 ai-manju；原创漫剧 = 两者交集（与官网页面命中率 100%）。
+async fn original_page(
+    state: &Api,
+    sub: &str,
+    page: u32,
+    size: u32,
+) -> Result<Value, String> {
+    let all = fetch_all_pages(state, "/api/videos?is_original=1").await?;
+    let manju = fetch_all_pages(state, "/api/videos/category/ai-manju").await?;
+    let manju_ids: std::collections::HashSet<i64> = manju
+        .iter()
+        .filter_map(|v| v.get("id").and_then(|i| i.as_i64()))
+        .collect();
+    let list: Vec<Value> = all
+        .into_iter()
+        .filter(|v| {
+            let id = v.get("id").and_then(|i| i.as_i64()).unwrap_or(0);
+            if sub == "manju" {
+                manju_ids.contains(&id)
+            } else {
+                !manju_ids.contains(&id)
+            }
+        })
+        .collect();
+    let total = list.len();
+    let size = size.max(1);
+    let start = (page.saturating_sub(1) as usize) * size as usize;
+    let items: Vec<Value> = list.into_iter().skip(start).take(size as usize).collect();
+    let pages = ((total as f64) / (size as f64)).ceil().max(1.0) as u64;
+    Ok(json!({
+        "items": items,
+        "pagination": { "page": page, "size": size, "total": total, "pages": pages }
+    }))
+}
+
+/// 频道 → 上游列表路由（声明式）：官网新增频道不用改代码，自动落到默认的
+/// `/api/videos/category/{cate}`；只有接口形态特殊的频道才需要加一行。
+#[derive(Clone, Copy)]
+struct CategoryRoute {
+    path: &'static str,
+    /// 原创频道的子分类（原创短剧 / 原创漫剧）没有独立接口，按 ai-manju 集合在本地切分
+    split_original: bool,
+    /// 子分类是否映射成排序参数（最近更新 = sort=new，精选推荐 = sort=random）
+    sub_sort: bool,
+}
+
+fn category_route(cate: &str) -> Option<CategoryRoute> {
+    let route = match cate {
+        // 官网 /original/ 独立页：官方 is_original 过滤器
+        "original" => CategoryRoute {
+            path: "/api/videos?is_original=1",
+            split_original: true,
+            sub_sort: false,
+        },
+        // 官网 /newest 独立页：全站按上架时间倒序（官方排序路由 new）
+        "new" => CategoryRoute {
+            path: "/api/videos?sort=new",
+            split_original: false,
+            sub_sort: false,
+        },
+        "ai-duanju" => CategoryRoute {
+            path: "/api/videos/category/ai-duanju",
+            split_original: false,
+            sub_sort: true,
+        },
+        "ai-manju" => CategoryRoute {
+            path: "/api/videos/category/ai-manju",
+            split_original: false,
+            sub_sort: true,
+        },
+        // 官网老版「长视频」频道：独立列表接口，结构同 items + pagination
+        "long" => CategoryRoute {
+            path: "/api/videos/long",
+            split_original: false,
+            sub_sort: false,
+        },
+        _ => return None,
+    };
+    Some(route)
 }
 
 #[tauri::command]
@@ -560,11 +682,33 @@ pub async fn api_category(
     cate: String,
     page: u32,
     size: u32,
+    sub: Option<String>,
 ) -> Result<Value, String> {
+    let sub = sub.unwrap_or_default();
+    let spec = match category_route(&cate) {
+        Some(spec) => spec,
+        // 官网新增的未知频道：默认按分类列表接口透传，零代码跟随
+        None => {
+            return state
+                .get(&format!("/api/videos/category/{cate}?page={page}&size={size}"))
+                .await
+        }
+    };
+    if spec.split_original && (sub == "duanju" || sub == "manju") {
+        return original_page(&state, &sub, page, size).await;
+    }
+    let extra = if spec.sub_sort {
+        match sub.as_str() {
+            "new" => "&sort=new",
+            "random" => "&sort=random",
+            _ => "",
+        }
+    } else {
+        ""
+    };
+    let joiner = if spec.path.contains('?') { '&' } else { '?' };
     state
-        .get(&format!(
-            "/api/videos/category/{cate}?page={page}&size={size}"
-        ))
+        .get(&format!("{}{joiner}page={page}&size={size}{extra}", spec.path))
         .await
 }
 

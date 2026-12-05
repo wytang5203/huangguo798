@@ -306,15 +306,123 @@ export async function api_me(_args, ctx) {
 }
 
 export async function api_feed(args, ctx) {
-  return apiGet(ctx, `/api/videos?page=${Number(args?.page) || 1}&size=${Number(args?.size) || 20}`);
+  const page = Number(args?.page) || 1;
+  const size = Number(args?.size) || 20;
+  // 首页固定用「推荐」流（与官方首页首屏同源）；异常/空列表退回 /api/videos 默认排序。
+  try {
+    const v = await apiGet(ctx, `/api/feed/recommend?page=${page}&size=${size}`);
+    if (Array.isArray(v?.items) && v.items.length) return v;
+  } catch {
+    /* 退回默认排序 */
+  }
+  return apiGet(ctx, `/api/videos?page=${page}&size=${size}`);
 }
+
+/**
+ * 频道内子分类（与官网 `hg-channel-tabs` 一一对应）：
+ * - 原创：全部原创 /original/、原创短剧 /original/duanju/、原创漫剧 /original/manju/
+ * - 新剧：最新上架 /newest（只有一档）
+ * - 短剧 / 漫剧：最近更新（sort=new）、当前热播（默认排序）、精选推荐（sort=random）
+ */
+export const CHANNEL_TABS = {
+  original: [
+    { sub: "all", name: "全部原创" },
+    { sub: "duanju", name: "原创短剧" },
+    { sub: "manju", name: "原创漫剧" },
+  ],
+  new: [{ sub: "new", name: "最新上架" }],
+  "ai-duanju": [
+    { sub: "new", name: "最近更新" },
+    { sub: "hot", name: "当前热播" },
+    { sub: "random", name: "精选推荐" },
+  ],
+  "ai-manju": [
+    { sub: "new", name: "最近更新" },
+    { sub: "hot", name: "当前热播" },
+    { sub: "random", name: "精选推荐" },
+  ],
+};
+
+/** 原创池缓存：官方没有「原创短剧/漫剧」接口，只能拉全量后按 ai-manju 集合切分 */
+const ORIG_TTL = 5 * 60 * 1000;
+let origPool = { at: 0, all: [], manju: new Set() };
+
+/** 拉全量：先取第 1 页拿到总页数，剩余页并发拉（原创池 317 条 ≈ 2 页） */
+async function fetchAllPages(ctx, path, size = 200) {
+  const url = (page) => `${path}${path.includes("?") ? "&" : "?"}page=${page}&size=${size}`;
+  const first = await apiGet(ctx, url(1));
+  const out = Array.isArray(first?.items) ? [...first.items] : [];
+  const pages = Math.min(Number(first?.pagination?.pages) || 1, 20);
+  if (pages > 1) {
+    const rest = await Promise.all(
+      Array.from({ length: pages - 1 }, (_, i) => apiGet(ctx, url(i + 2)).catch(() => null)),
+    );
+    for (const v of rest) if (Array.isArray(v?.items)) out.push(...v.items);
+  }
+  return out;
+}
+
+async function originalPoolData(ctx) {
+  if (origPool.all.length && Date.now() - origPool.at < ORIG_TTL) return origPool;
+  const [all, manju] = await Promise.all([
+    fetchAllPages(ctx, "/api/videos?is_original=1"),
+    fetchAllPages(ctx, "/api/videos/category/ai-manju"),
+  ]);
+  origPool = { at: Date.now(), all, manju: new Set(manju.map((v) => v.id)) };
+  return origPool;
+}
+
+/** 原创短剧 = is_original 且不属于 ai-manju；原创漫剧 = 两者交集（与官网页面命中率 100%） */
+async function originalPage(ctx, sub, page, size) {
+  const pool = await originalPoolData(ctx);
+  const list =
+    sub === "manju"
+      ? pool.all.filter((v) => pool.manju.has(v.id))
+      : sub === "duanju"
+        ? pool.all.filter((v) => !pool.manju.has(v.id))
+        : pool.all;
+  const start = (page - 1) * size;
+  return {
+    items: list.slice(start, start + size),
+    pagination: { page, size, total: list.length, pages: Math.max(1, Math.ceil(list.length / size)) },
+  };
+}
+
+/**
+ * 频道 → 上游列表路由（声明式）：官网新增频道不用改代码，自动落到默认的
+ * `/api/videos/category/{cate}`；只有接口形态特殊的频道才需要加一行。
+ */
+const CATEGORY_ROUTES = {
+  // 官网 /original/ 独立页：官方 is_original 过滤器（子分类在本地按漫剧集合切分）
+  original: { path: "/api/videos?is_original=1", splitOriginal: true },
+  // 官网 /newest 独立页：全站按上架时间倒序（官方排序路由 new）
+  new: { path: "/api/videos?sort=new" },
+  "ai-duanju": { path: "/api/videos/category/ai-duanju", subSort: true },
+  "ai-manju": { path: "/api/videos/category/ai-manju", subSort: true },
+  // 官网老版「长视频」频道：独立列表接口，结构同 items + pagination
+  long: { path: "/api/videos/long" },
+};
+
+/** 频道内子分类 → 排序参数：最近更新/最新上架 = new，精选推荐 = random，当前热播 = 官方默认 */
+const SUB_SORT = { new: "&sort=new", random: "&sort=random" };
 
 export async function api_category(args, ctx) {
   const cate = String(args?.cate ?? "");
-  return apiGet(
-    ctx,
-    `/api/videos/category/${cate}?page=${Number(args?.page) || 1}&size=${Number(args?.size) || 20}`,
-  );
+  const sub = String(args?.sub ?? "");
+  const page = Number(args?.page) || 1;
+  const size = Number(args?.size) || 20;
+
+  const spec = CATEGORY_ROUTES[cate];
+  if (!spec) {
+    // 官网新增的未知频道：默认按分类列表接口透传，零代码跟随
+    return apiGet(ctx, `/api/videos/category/${cate}?page=${page}&size=${size}`);
+  }
+  if (spec.splitOriginal && (sub === "duanju" || sub === "manju")) {
+    return originalPage(ctx, sub, page, size);
+  }
+  const extra = spec.subSort ? SUB_SORT[sub] || "" : "";
+  const joiner = spec.path.includes("?") ? "&" : "?";
+  return apiGet(ctx, `${spec.path}${joiner}page=${page}&size=${size}${extra}`);
 }
 
 export async function api_categories() {

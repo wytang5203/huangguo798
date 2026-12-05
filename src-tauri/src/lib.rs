@@ -65,6 +65,37 @@ pub fn run() {
                 let state: tauri::State<Api> = app.state();
                 state.session.bind(dir);
             }
+            // 线路自愈：line.json 缺失或线路失效时，`base()` 会停在地址发布页
+            // （`hgai10.com`，没有 /api），所有业务请求都会 404。这里异步探一次，
+            // 不通就从发布页重新解析可用镜像并落盘，避免新装 / 清数据后「分类空、首页空」。
+            tauri::async_runtime::spawn(async {
+                let origin = net::base();
+                if crate::lines::probe_api(&origin).await.is_ok() {
+                    return;
+                }
+                let refreshed = crate::lines::refresh().await;
+                let mut picked = refreshed
+                    .get("picked")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                // 优先国内镜像；固定线路里的「备用线路」（huangguoai.com）需要代理，
+                // 只在没有镜像可用时才选它
+                if let Some(list) = refreshed.get("probes").and_then(|p| p.as_array()) {
+                    if let Some(url) = list
+                        .iter()
+                        .filter(|p| p.get("ok").and_then(|b| b.as_bool()) == Some(true))
+                        .filter_map(|p| p.get("url").and_then(|u| u.as_str()))
+                        .find(|u| !u.contains("huangguoai.com") && !u.contains("hgai10.com"))
+                    {
+                        picked = Some(url.to_string());
+                    }
+                }
+                if let Some(p) = picked {
+                    if p != origin {
+                        let _ = net::set_base(&p);
+                    }
+                }
+            });
             // macOS 主窗口在此创建：先按系统红绿灯尺寸算出居中位置（见 macos_titlebar.rs）
             #[cfg(target_os = "macos")]
             macos_titlebar::create_main_window(app)?;
