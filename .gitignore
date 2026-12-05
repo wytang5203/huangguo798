@@ -10,6 +10,7 @@ dist-mobile/
 dist-ios/
 dist-windows/
 dist-ci/
+packages/
 test-results/
 src-tauri/target/
 src-tauri/gen/

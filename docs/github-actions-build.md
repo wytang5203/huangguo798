@@ -125,7 +125,22 @@ PowerShell 要用 `HttpWebRequest` + `AllowAutoRedirect=false` 手动取 `Locati
 
 ## 五、下载产物到本地（Windows / PowerShell）
 
-产物统一落在 `C:\HGhub-main\dist-ci\`（已在 `.gitignore` 里，不会被提交）。
+产物固定落在 `C:\HGhub-main\dist-ci\`（已在 `.gitignore` 里，不会被提交）。
+**只有这一个目录**，不要再用别的名字（每次下载会先清空，只保留最新一套，避免新旧包混在一起）。
+
+一键下载（推荐）：
+
+```powershell
+# 最新一次 Build All 的产物 → dist-ci\
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-artifacts.ps1
+
+# 指定某次 run；job 还没跑完就等（默认最多 45 分钟）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-artifacts.ps1 -RunId 47511982451 -Wait
+```
+
+脚本从 Windows 凭据库读 git 的 GitHub token（不打印明文），下载 artifact 后解压并删掉中间 zip。
+
+下面是手工步骤（想看原理时对照）：
 
 ```powershell
 # 1) 从 Windows 凭据库读 git 的 GitHub token（不打印明文）
