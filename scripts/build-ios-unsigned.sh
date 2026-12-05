@@ -94,12 +94,18 @@ rm -f "$IPA"
 (cd "$PACKAGE_DIR" && zip -qr "$IPA" Payload)
 unzip -tq "$IPA"
 
-# 不要用 unzip -l 列表判断：包内中文路径是非 UTF-8 字节，
-# BSD grep 会当二进制处理、pipefail 下计数也拿不到，之前误判成空壳。
-if ! unzip -p "$IPA" 'Payload/*/assets/index.html' 2>/dev/null | head -c 200 | grep -aq '<html'; then
+# IPA 校验：解压到临时目录、在文件系统层面找，不再解析 unzip 的中文路径列表。
+# 包内中文名是非 UTF-8 字节，BSD grep 会按二进制处理、pipefail 下还拿不到计数，
+# 上一版就是因此把「明明有 index.html 的好包」误判成空壳。
+VERIFY_DIR=$(mktemp -d)
+unzip -q "$IPA" -d "$VERIFY_DIR"
+ENTRY=$(find "$VERIFY_DIR" -path '*/assets/index.html' -type f | head -n1)
+if [[ -z "$ENTRY" || ! -s "$ENTRY" ]]; then
   echo 'ERROR: IPA 里没有前端资源，拒绝上传空壳包' >&2
-  unzip -l "$IPA" | head -n 30 >&2
+  find "$VERIFY_DIR" -maxdepth 4 -type d | head -n 20 >&2
   exit 1
 fi
-echo '[verify] assets/index.html 已在 ipa 内'
+grep -aq 'id="root"' "$ENTRY"
+echo "[verify] assets/index.html 已在 ipa 内（$(wc -c < "$ENTRY" | tr -d ' ') bytes）"
+rm -rf "$VERIFY_DIR"
 ls -lh "$IPA"
