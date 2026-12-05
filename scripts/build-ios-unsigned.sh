@@ -34,6 +34,17 @@ fi
 
 # Tauri generates lowercase debug/release configurations. Using Release
 # silently selected debug in the original workflow.
+# 前端资源必须自己先构建、先灌进 gen/apple/assets。
+# `pnpm tauri ios build --open --ci` 是后台进程，它内部的前端构建与 xcodebuild 并发，
+# dist 经常晚于 Xcode 的 CpResource 才落盘 → .app/assets 是空目录 → 白壳子（和 Android 同一个坑）。
+pnpm build >/dev/null
+DIST="$ROOT/dist"
+test -f "$DIST/index.html"
+mkdir -p src-tauri/gen/apple/assets
+cp -R "$DIST"/. src-tauri/gen/apple/assets/
+test -f src-tauri/gen/apple/assets/index.html
+echo "[assets-src] $(find src-tauri/gen/apple/assets -type f | wc -l) files"
+
 XCODE_TOOLCHAIN="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain"
 test -d "$XCODE_TOOLCHAIN/usr/lib/swift/iphoneos"
 xcodebuild build \
@@ -79,8 +90,10 @@ IPA="$ROOT/artifacts/HGhub_${VERSION}_ios.ipa"
 (cd "$PACKAGE_DIR" && zip -qr "$IPA" Payload)
 unzip -tq "$IPA"
 
-if ! unzip -l "$IPA" | grep -q 'Payload/.*\.app/assets/index\.html'; then
+ASSET_HITS=$(unzip -l "$IPA" | grep -c 'assets/index\.html' || true)
+if [[ "${ASSET_HITS:-0}" -eq 0 ]]; then
   echo 'ERROR: IPA 里没有前端资源，拒绝上传空壳包' >&2
+  unzip -l "$IPA" | head -n 30 >&2
   exit 1
 fi
 echo '[verify] assets/index.html 已在 ipa 内'
