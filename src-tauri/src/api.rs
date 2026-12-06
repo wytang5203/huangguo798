@@ -707,12 +707,41 @@ fn strip_tags(html: &str) -> String {
 }
 
 /// 「更新至10集」→ (10,false)、「全16集」→ (16,true)
+/// 与 Web 的 `/(\d+)\s*集/`、`/全\s*\d+\s*集/` 完全等价：
+/// 集数取**第一个**「数字 + 可选空白 + 集」里的数字（不能把所有数字拼起来，
+/// 否则「第2季 更新至16集」会变成 216 集）；「全 + 数字 + 集」才算完结。
 fn ep_info(text: &str) -> (i64, bool) {
-    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-    (
-        digits.parse().unwrap_or(0),
-        text.contains('全') && text.contains('集'),
-    )
+    let chars: Vec<char> = text.chars().collect();
+    let mut count: Option<i64> = None;
+    let mut finished = false;
+    for (i, c) in chars.iter().enumerate() {
+        if *c != '集' {
+            continue;
+        }
+        let mut end = i;
+        while end > 0 && chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && chars[start - 1].is_ascii_digit() {
+            start -= 1;
+        }
+        if start == end {
+            continue; // 「集」前面没有数字，不是集数
+        }
+        if count.is_none() {
+            let num: String = chars[start..end].iter().collect();
+            count = Some(num.parse().unwrap_or(0));
+        }
+        let mut k = start;
+        while k > 0 && chars[k - 1].is_whitespace() {
+            k -= 1;
+        }
+        if k > 0 && chars[k - 1] == '全' {
+            finished = true;
+        }
+    }
+    (count.unwrap_or(0), finished)
 }
 
 /**
