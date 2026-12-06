@@ -610,8 +610,12 @@ async fn categories_dynamic() -> Result<Value, String> {
         sort: i64,
     }
     let mut rows: Vec<Row> = Vec::new();
+    // 探活只用来剔掉「官网已删的栏目」；已知频道（FALLBACK_CATEGORIES，即产品固定四档）
+    // 探活失败时仍然保留 —— 手机端并发探活更容易超时，一旦按失败剔除，
+    // 「短剧/漫剧」会整块从分类页消失（用户实报过，与 Web 端 `known` 同款逻辑）。
+    let known = |cate: &str| FALLBACK_CATEGORIES.iter().any(|(c, _, _)| *c == cate);
     for (cate, name, sort, handle) in probes {
-        if !handle.await.unwrap_or(false) {
+        if !handle.await.unwrap_or(false) && !known(&cate) {
             continue;
         }
         let local = FALLBACK_CATEGORIES.iter().find(|(c, _, _)| *c == cate);

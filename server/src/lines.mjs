@@ -431,8 +431,12 @@ async function categoriesDynamic() {
   const checks = await Promise.all(candidates.map((c) => cateAlive(c.cate)));
   refreshCateMeta();
   const meta = cateMeta.map;
+  // 探活只用来剔掉「官网已删的栏目」；已知频道（FALLBACK_CATEGORIES，即产品固定四档）
+  // 探活失败时仍然保留 —— 手机端并发探活（12 条加密握手）更容易超时，
+  // 一旦按失败剔除，「短剧/漫剧」会整块从分类页消失（用户实报过）。
+  const known = new Set(FALLBACK_CATEGORIES.map(([c]) => c));
   const items = candidates
-    .filter((_, i) => checks[i])
+    .filter((c, i) => checks[i] || known.has(c.cate))
     .map(({ cate, name, sort }) => {
       const local = FALLBACK_CATEGORIES.find(([c]) => c === cate);
       return {

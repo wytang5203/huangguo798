@@ -129,10 +129,12 @@ export default function Category({ wide, active }: { wide: boolean; active: bool
 
   useEffect(() => {
     // 首次打开分类才加载，避免启动时后台频道请求/封面与首页视频竞争网络。
-    if (!active || started.current) return;
+    // 必须等线路门闸放开：lineReady 之前发出去的预览请求会打在还没确定的线路上，
+    // 失败的频道会被 isGone 误判成「已下线」而整块消失（短剧/漫剧只加载一半就是这么来的）。
+    if (!active || !lineReady || started.current) return;
     started.current = true;
     channels.forEach(c => { void loadPreview(c.cate); });
-  }, [active, loadPreview, channels]);
+  }, [active, lineReady, loadPreview, channels]);
 
   useEffect(() => {
     // 同一次换线路只处理一遍：lineVersion 不变时直接跳过。
