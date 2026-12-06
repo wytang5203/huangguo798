@@ -671,6 +671,26 @@ export async function officialOriginalOrder(sub) {
   return ids;
 }
 
+/** 网络诊断用：把「官网顺序」这条链路的真实结果带出来（与 Rust 侧 `order_diag` 等价） */
+export async function diagnoseOrder() {
+  const origin = net.base();
+  const out = { base: origin, page_hosts: await pageHosts().catch(() => []) };
+  try {
+    const first = await fetchOrderPage(`${origin}/original/`);
+    out.original = { ok: true, ids: first.ids.length, total: first.total, first: first.ids.slice(0, 5) };
+  } catch (e) {
+    out.original = { ok: false, error: e?.message || String(e) };
+  }
+  try {
+    const html = await fetchPageHtml(`${origin}/ranks/hot/`, "hg-rank-list");
+    const items = parseRankPage(html);
+    out.rank_hot = { ok: true, items: items.length, first: items.slice(0, 3).map((v) => v.video_id) };
+  } catch (e) {
+    out.rank_hot = { ok: false, error: e?.message || String(e) };
+  }
+  return out;
+}
+
 /** 按官网顺序重排：命中的按官网位置前置，官网有但接口没给的（已下线）自然跳过，其余保持接口原序追加 */
 function applyOfficialOrder(list, ids) {
   if (!ids.length) return list;

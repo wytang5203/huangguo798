@@ -597,5 +597,12 @@ export async function diagnose() {
     out.site_ok = false;
     out.site_error = e.message;
   }
+  // 官网顺序链路（原创/榜单是否真的抓到 SSR 页面）；动态 import 避开与 commands.mjs 的循环引用
+  try {
+    const mod = await import("./commands.mjs");
+    out.order = await mod.diagnoseOrder();
+  } catch (e) {
+    out.order = { error: e?.message || String(e) };
+  }
   return out;
 }

@@ -569,6 +569,8 @@ pub async fn diagnose() -> Value {
         "dns": dns,
         "http": http,
         "api": api,
+        // 官网顺序链路（原创/榜单是否真的抓到 SSR 页面）：排序问题的一张现场照片
+        "order": crate::api::order_diag().await,
         "proxy_active": has_active_proxy(),
         "windows_registry_proxy": windows_registry_proxy().map(|p| redact_proxy(&p)),
         "env": {

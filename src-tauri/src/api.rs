@@ -58,6 +58,41 @@ pub async fn net_diag() -> Result<Value, String> {
     Ok(crate::net::diagnose().await)
 }
 
+/// 「官网顺序」链路的自检快照：抓没抓到页面、解析出多少 id、榜单来自页面还是接口。
+///
+/// 排序出问题时，用户点「网络诊断」就能把这段连同其它信息一起复制出来 ——
+/// 不用再靠猜「到底是没抓到页面，还是装了旧包」。
+pub async fn order_diag() -> Value {
+    let origin = base();
+    let order_page = match fetch_order_page(&format!("{origin}/original/")).await {
+        Ok((ids, total)) => json!({
+            "ok": true,
+            "ids": ids.len(),
+            "total": total,
+            "first": ids.iter().take(5).copied().collect::<Vec<i64>>(),
+        }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    };
+    let rank_page = match fetch_rank_page("hot").await {
+        Ok(items) => json!({
+            "ok": true,
+            "items": items.len(),
+            "first": items
+                .iter()
+                .take(3)
+                .filter_map(|v| v.get("video_id").and_then(|x| x.as_i64()))
+                .collect::<Vec<i64>>(),
+        }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    };
+    json!({
+        "base": origin,
+        "page_hosts": page_hosts().await,
+        "original": order_page,
+        "rank_hot": rank_page,
+    })
+}
+
 /* ───────────────────────── 线路（数据源） ───────────────────────── */
 
 /// 当前线路 + 固定线路清单（镜像线路另外按需拉取）。
