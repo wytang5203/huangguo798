@@ -2239,3 +2239,67 @@ mod tests {
         assert!(!is_newer("", "1.0.1"));
     }
 }
+
+/// 官网顺序链路的一次性诊断（`cargo test --lib probe_pages -- --nocapture`）。
+///
+/// 「Web 对、移动端不对」只能靠**移动端真实请求**判断，不能靠读代码猜：
+/// 这里把页面抓取结果、解析出的 id、官网顺序长度全部打出来，
+/// 在 CI（或真机 adb logcat）里一眼看出是哪一环断了。
+#[cfg(test)]
+mod page_probe {
+    use super::*;
+
+    fn head(ids: &[i64], n: usize) -> String {
+        ids.iter()
+            .take(n)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[tokio::test]
+    async fn probe_pages() {
+        let _ = crate::net::set_base("https://v8up.dfyywnzli.cc");
+        println!("PROBE base = {}", base());
+        println!("PROBE strict = {}", crate::network_policy::strict_security());
+        println!("PROBE page_hosts = {:?}", page_hosts().await);
+
+        for (path, expect) in [
+            ("/original/", "data-panel-total=\""),
+            ("/original/duanju/", "data-panel-total=\""),
+            ("/ranks/hot/", "hg-rank-list"),
+            ("/newest", "data-hg-pager-jump"),
+            ("/ai-duanju/", "data-channel-panel="),
+        ] {
+            let url = format!("{}{}", base(), path);
+            match fetch_html(&url, expect).await {
+                Ok(html) => {
+                    let (ids, total) = parse_order_page(&html);
+                    println!(
+                        "PROBE PAGE OK  {path} bytes={} has_expect={} parse_ids={} total={} first10={}",
+                        html.len(),
+                        html.contains(expect),
+                        ids.len(),
+                        total,
+                        head(&ids, 10)
+                    );
+                }
+                Err(e) => println!("PROBE PAGE ERR {path} -> {e}"),
+            }
+        }
+
+        let order = official_original_order("").await;
+        println!("PROBE ORDER orig len={} first10={}", order.len(), head(&order, 10));
+
+        match fetch_rank_page("hot").await {
+            Ok(items) => {
+                let ids: Vec<i64> = items
+                    .iter()
+                    .filter_map(|v| v.get("video_id").and_then(|x| x.as_i64()))
+                    .collect();
+                println!("PROBE RANK items={} first10={}", items.len(), head(&ids, 10));
+            }
+            Err(e) => println!("PROBE RANK ERR {e}"),
+        }
+    }
+}

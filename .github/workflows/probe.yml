@@ -1,0 +1,41 @@
+name: Probe (order chain)
+
+# 只做诊断，不出包：跑 src-tauri 里 page_probe 这个 #[cfg(test)] 用例，
+# 把移动端（Rust）真实的页面抓取结果、解析出的 id、官网顺序全部打到日志。
+# 用法：Actions → Probe (order chain) → Run workflow
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    name: Order chain probe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: windows-x64
+
+      - run: pnpm install --frozen-lockfile
+
+      # license.rs 里 include_str! 静态引用，文件必须存在才能编译
+      - name: 准备激活码表
+        shell: bash
+        run: |
+          mkdir -p licenses
+          : > licenses/codes.txt
+
+      - run: pnpm build
+
+      - name: 官网顺序诊断（打印 base / 页面抓取 / 解析 id）
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib page_probe -- --nocapture --test-threads=1
