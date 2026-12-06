@@ -1,13 +1,13 @@
-name: Build All (Windows + APK + IPA)
+name: Build All (Windows + APK)
 
-# 一次运行产出 Windows 安装包 + Android APK + iOS 未签名 IPA，
-# 三个包来自**同一个 commit**，从根上避免「安卓是新的、桌面还是旧的」。
+# 一次运行产出 Windows 安装包 + Android APK，
+# 两个包来自**同一个 commit**，从根上避免「安卓是新的、桌面还是旧的」。
 #   - Windows：MSVC 构建，exe 自带 WebView2，附带更新签名 .sig
 #   - Android：debug 签名（可直接侧载；与 release 签名不同，装前先卸载旧版）
-#   - iOS：未签名生产包（TrollStore / AltStore / 轻松签 等自签安装）
+# iOS 已按需求停出（需要时用 build-ios.yml / 手动 workflow，脚本保留在 scripts/）。
 #
-# 用法：Actions → Build All (Windows + APK + IPA) → Run workflow
-# 产物：Artifacts 里 windows-x64 / android-apk / ios-unsigned
+# 用法：Actions → Build All (Windows + APK) → Run workflow
+# 产物：Artifacts 里 windows-x64 / android-debug
 
 on:
   workflow_dispatch:
@@ -117,107 +117,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: android-debug
-          path: artifacts/*
-          if-no-files-found: error
-
-  # ================= iOS：未签名 IPA =================
-  ios:
-    name: iOS IPA (unsigned)
-    # macos-latest 现在是 arm64 运行器，容量紧张时排队超过 15 分钟会被取消
-    # （annotation: job was not acquired by Runner ... after multiple attempts）。
-    # Intel 运行器是 x86_64，xcodebuild -sdk iphoneos 交叉编译 arm64 真机包没有区别。
-    runs-on: macos-15-intel
-    env:
-      APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
-          key: ios-build
-
-      - run: pnpm install --frozen-lockfile
-
-      - name: 写入激活码表
-        shell: bash
-        env:
-          CODES_B64: ${{ secrets.HG_LICENSE_CODES_B64 }}
-        run: |
-          mkdir -p licenses
-          if [ -n "${CODES_B64:-}" ]; then
-            echo "$CODES_B64" | base64 -d > licenses/.codes.raw
-            # secret 可能是 gzip 压缩过的（码多时 base64 会超 GitHub 48KB 上限），自动识别
-            if gzip -t licenses/.codes.raw 2>/dev/null; then
-              gunzip -c licenses/.codes.raw > licenses/.codes.body
-            else
-              cp licenses/.codes.raw licenses/.codes.body
-            fi
-            # 统一成 LF；不要用 sed -i，macOS 的 sed 不接受 GNU 写法
-            tr -d '\r' < licenses/.codes.body > licenses/codes.txt
-            rm -f licenses/.codes.raw licenses/.codes.body
-            echo "codes=$(grep -cvE '^[[:space:]]*(#|$)' licenses/codes.txt) lines=$(wc -l < licenses/codes.txt)"
-          else
-            echo "::warning::未配置 HG_LICENSE_CODES_B64，激活码表为空（没人能激活！）"
-            : > licenses/codes.txt
-          fi
-
-      - name: 初始化 iOS Xcode 工程 + 横竖屏/ATS 配置
-        run: |
-          pnpm tauri ios init --ci
-          for plist in $(find src-tauri/gen/apple -name "Info.plist" 2>/dev/null); do
-            for key in "UISupportedInterfaceOrientations" "UISupportedInterfaceOrientations~iphone" "UISupportedInterfaceOrientations~ipad"; do
-              /usr/libexec/PlistBuddy -c "Delete :${key}" "$plist" 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Add :${key} array" "$plist"
-              /usr/libexec/PlistBuddy -c "Add :${key}:0 string UIInterfaceOrientationPortrait" "$plist"
-              /usr/libexec/PlistBuddy -c "Add :${key}:1 string UIInterfaceOrientationLandscapeLeft" "$plist"
-              /usr/libexec/PlistBuddy -c "Add :${key}:2 string UIInterfaceOrientationLandscapeRight" "$plist"
-            done
-            /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "$plist" 2>/dev/null || true
-            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$plist"
-            /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$plist"
-          done
-
-      - name: 构建未签名 IPA
-        shell: bash
-        run: |
-          V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          bash scripts/build-ios-unsigned.sh "$V"
-
-      - name: 校验 IPA 已编入「分类与官网同步」新命令
-        shell: bash
-        run: |
-          # 直接从 .app 里按 CFBundleExecutable 找主二进制（与打包脚本同一套定位），
-          # 之前用 find+perm 猜路径，容易选到别的东西导致误报。
-          PRODUCT_NAME="$(node -p "require('./src-tauri/tauri.conf.json').productName")"
-          APP="$PWD/build_output/Build/Products/release-iphoneos/${PRODUCT_NAME}.app"
-          test -d "$APP"
-          BIN="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
-          test -s "$BIN"
-          # 直接对二进制做 grep -a（不再用 strings | grep：
-          # grep -q 提前关管道会让 strings 收到 SIGPIPE，判定不可靠）
-          for s in api_categories public_categories hg-home-nav-list; do
-            if ! grep -aqF "$s" "$BIN"; then
-              echo "ERROR: binary missing [$s], code not compiled in" >&2
-              exit 1
-            fi
-          done
-          echo "OK: 新命令已编入 $BIN"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ios-unsigned
           path: artifacts/*
           if-no-files-found: error
 

@@ -211,8 +211,12 @@ async fn mirrors_from_seed_entries() -> Result<Value, String> {
     Ok(json!({ "source": "seed-entries", "items": items }))
 }
 
-/// 拉地址发布页 → 解析 publish.js → 拼出镜像地址；失败时依次回退种子站点接口、导航页与内置根域名。
-pub async fn mirrors() -> Result<Value, String> {
+/// 镜像清单缓存（5 分钟）。三级来源全是网络请求，不缓存时页面抓取每次失败
+/// 都要重跑一遍，首屏会卡十几秒。
+const MIRROR_TTL: Duration = Duration::from_secs(5 * 60);
+static MIRROR_CACHE: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(|| Mutex::new(None));
+
+async fn mirrors_uncached() -> Result<Value, String> {
     if let Ok(v) = mirrors_from_publish_page().await {
         return Ok(v);
     }
@@ -227,6 +231,22 @@ pub async fn mirrors() -> Result<Value, String> {
         DEFAULT_SUBDOMAINS.iter().map(|s| s.to_string()).collect(),
     );
     Ok(json!({ "source": "builtin-seed", "items": items }))
+}
+
+/// 拉地址发布页 → 解析 publish.js → 拼出镜像地址；失败时依次回退种子站点接口、导航页与内置根域名。
+pub async fn mirrors() -> Result<Value, String> {
+    if let Ok(guard) = MIRROR_CACHE.lock() {
+        if let Some((at, value)) = guard.as_ref() {
+            if at.elapsed() < MIRROR_TTL {
+                return Ok(value.clone());
+            }
+        }
+    }
+    let value = mirrors_uncached().await?;
+    if let Ok(mut guard) = MIRROR_CACHE.lock() {
+        *guard = Some((Instant::now(), value.clone()));
+    }
+    Ok(value)
 }
 
 /* ───────────────────────── 获取最新网址 + 自动挑可用线路 ───────────────────────── */

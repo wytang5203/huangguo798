@@ -147,8 +147,14 @@ async function mirrorsFromSeedEntries() {
   return { source: "seed-entries", items: buildMirrorItems(domains, DEFAULT_SUBDOMAINS) };
 }
 
-/** 拉地址发布页 → 解析 publish.js → 拼镜像地址；逐级回退 */
-export async function mirrors() {
+/**
+ * 镜像清单缓存。三级来源全是网络请求（发布页 → 种子接口 → 导航页），
+ * 没缓存时一次要好几秒；而页面抓取每次失败都要问一遍，首屏就会卡十几秒。
+ */
+const MIRROR_TTL = 5 * 60 * 1000;
+let mirrorCache = null;
+
+async function mirrorsUncached() {
   for (const fn of [mirrorsFromPublishPage, mirrorsFromSeedEntries, mirrorsFromNavPage]) {
     try {
       const value = await fn();
@@ -161,6 +167,14 @@ export async function mirrors() {
     source: "builtin-seed",
     items: buildMirrorItems(SEED_MIRROR_DOMAINS, DEFAULT_SUBDOMAINS),
   };
+}
+
+/** 拉地址发布页 → 解析 publish.js → 拼镜像地址；逐级回退（结果缓存 5 分钟） */
+export async function mirrors() {
+  if (mirrorCache && Date.now() - mirrorCache.at < MIRROR_TTL) return mirrorCache.value;
+  const value = await mirrorsUncached();
+  mirrorCache = { at: Date.now(), value };
+  return value;
 }
 
 /* ───────────────────────── 最新网址 + 自动挑线路 ───────────────────────── */

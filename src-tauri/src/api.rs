@@ -792,18 +792,51 @@ fn url_path(url: &str) -> Option<String> {
     Some(rest[p..].to_string())
 }
 
-async fn fetch_once(url: &str) -> Result<String, String> {
-    let resp = crate::net::get(url, Duration::from_secs(20), Some("text/html"), None).await?;
+async fn fetch_once_t(url: &str, timeout: Duration) -> Result<String, String> {
+    let resp = crate::net::get(url, timeout, Some("text/html"), None).await?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
     resp.text().await.map_err(|e| crate::net::err_text(&e))
 }
 
-/// 当前线路抓不到页面时，换镜像线路重抓。
-/// 各线路的 SSR 页面内容一致（榜单 / 原创首屏顺序实测相同），
-/// 手机网络对单条线路失败很常见，换一条就能拿到与 Web 端相同的顺序。
-async fn fallback_hosts() -> Vec<String> {
+async fn fetch_once(url: &str) -> Result<String, String> {
+    fetch_once_t(url, Duration::from_secs(20)).await
+}
+
+/// 页面线路缓存：base →（写入时间, 真能出 SSR 页面的 host）。
+///
+/// 这是「Web 顺序对、手机不对」的根因：默认线路 `hgai10.com` 是**最新地址入口
+/// 导航页**，首页 200 但 `/original/`、`/ranks/{kind}/`、`/{cate}/` 全是 404。
+/// API 走 `POST /api/edge/request` 信封所以还能用，页面却一条都抓不到 ——
+/// 于是原创按接口原序、榜单退回接口 20 条，看起来就是「排序没生效」。
+/// 因此页面源不能在 base 上吊死，必须自己在镜像里探一条真能出页面的。
+static PAGE_HOST: Lazy<Mutex<HashMap<String, (Instant, String)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+const PAGE_HOST_TTL: Duration = Duration::from_secs(10 * 60);
+
+fn page_host_cached(origin: &str) -> Option<String> {
+    let guard = PAGE_HOST.lock().ok()?;
+    let (at, host) = guard.get(origin)?;
+    (at.elapsed() < PAGE_HOST_TTL).then(|| host.clone())
+}
+
+fn remember_page_host(origin: &str, host: &str) {
+    if let Ok(mut guard) = PAGE_HOST.lock() {
+        guard.insert(origin.to_string(), (Instant::now(), host.to_string()));
+    }
+}
+
+/// 把站内 URL 的 origin 换成候选线路，保留 path + query。
+fn with_origin(url: &str, host: &str) -> String {
+    match url_path(url) {
+        Some(path) => format!("{host}{path}"),
+        None => url.to_string(),
+    }
+}
+
+/// 页面候选线路：镜像清单里的业务线路（base 本身由调用处先试）。
+async fn page_hosts() -> Vec<String> {
     let Ok(v) = crate::lines::mirrors().await else {
         return Vec::new();
     };
@@ -815,8 +848,11 @@ async fn fallback_hosts() -> Vec<String> {
             if url.is_empty() || url.trim_end_matches('/') == cur.trim_end_matches('/') {
                 continue;
             }
-            out.push(url.trim_end_matches('/').to_string());
-            if out.len() >= 2 {
+            let host = url.trim_end_matches('/').to_string();
+            if !out.contains(&host) {
+                out.push(host);
+            }
+            if out.len() >= 6 {
                 break;
             }
         }
@@ -824,22 +860,65 @@ async fn fallback_hosts() -> Vec<String> {
     out
 }
 
-/// 抓 HTML 页面：与 Web 端一致做**两次尝试**（第二次前等 300ms），
-/// 仍失败再换镜像线路各试一次 —— 否则回退成接口序，就表现成「和 Web 版顺序不一样」。
-async fn fetch_html(url: &str) -> Result<String, String> {
+/// 抓 HTML 页面。`expect` 是这个页面**必须包含**的结构标记：
+/// 光判 200 不够 —— 导航页/错误页也 200，解析出来是空的，最后悄悄退回接口序，
+/// 就成了「Web 对、手机不对」。顺序：缓存线路 → 当前线路（2 次）→ 镜像并发探测。
+async fn fetch_html(url: &str, expect: &str) -> Result<String, String> {
+    let origin = base();
     let mut last = String::from("页面抓取失败");
+
+    // 1) 上次探到的页面线路
+    if let Some(host) = page_host_cached(&origin) {
+        let target = with_origin(url, &host);
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            match fetch_once(&target).await {
+                Ok(html) if html.contains(expect) => return Ok(html),
+                Ok(_) => {
+                    last = "页面结构不符".to_string();
+                    break;
+                }
+                Err(e) => last = e,
+            }
+        }
+    }
+
+    // 2) 当前线路：与 Web 端一致两次尝试（第二次前等 300ms）
     for attempt in 0..2 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         match fetch_once(url).await {
-            Ok(html) => return Ok(html),
+            Ok(html) if html.contains(expect) => {
+                remember_page_host(&origin, &origin);
+                return Ok(html);
+            }
+            Ok(_) => {
+                last = "页面结构不符".to_string();
+                break;
+            }
             Err(e) => last = e,
         }
     }
-    if let Some(path) = url_path(url) {
-        for host in fallback_hosts().await {
-            if let Ok(html) = fetch_once(&format!("{host}{path}")).await {
+
+    // 3) 镜像线路：各线路 SSR 内容一致（榜单/原创首屏实测相同），
+    //    并发探前 6 条，谁先返回可用页面就用谁，并记住它
+    let mut handles = Vec::new();
+    for host in page_hosts().await {
+        let target = with_origin(url, &host);
+        handles.push((
+            host,
+            tokio::spawn(async move {
+                fetch_once_t(&target, Duration::from_secs(8)).await
+            }),
+        ));
+    }
+    for (host, handle) in handles {
+        if let Ok(Ok(html)) = handle.await {
+            if html.contains(expect) {
+                remember_page_host(&origin, &host);
                 return Ok(html);
             }
         }
@@ -848,7 +927,7 @@ async fn fetch_html(url: &str) -> Result<String, String> {
 }
 
 async fn fetch_home_html(origin: &str) -> Result<String, String> {
-    fetch_html(&format!("{origin}/")).await
+    fetch_html(&format!("{origin}/"), "hg-card-grid").await
 }
 
 /// 首页卡片序列 + 推荐池；页面拿不到时返回 None（调用方退回推荐流）。
@@ -1112,7 +1191,8 @@ fn parse_order_page(html: &str) -> (Vec<i64>, usize) {
 }
 
 async fn fetch_order_page(url: &str) -> Result<(Vec<i64>, usize), String> {
-    let html = fetch_html(url).await?;
+    // 首页也有 data-track-item-id，不能拿它当判据；`data-panel-total` 只有原创/频道列表页才有
+    let html = fetch_html(url, "data-panel-total=\"").await?;
     Ok(parse_order_page(&html))
 }
 
@@ -1335,7 +1415,13 @@ fn parse_single_grid(html: &str) -> (Vec<i64>, usize) {
 
 async fn fetch_channel_order_page(cate: &str, sub: &str, n: usize) -> Result<(Vec<i64>, usize), String> {
     let url = format!("{}{}", crate::net::base(), channel_page_url(cate, sub, n));
-    let html = fetch_html(&url).await?;
+    // 新剧是单档整页列表（没有 data-channel-panel），用分页跳转标记区分首页
+    let expect = if cate == "new" {
+        "data-hg-pager-jump"
+    } else {
+        "data-channel-panel="
+    };
+    let html = fetch_html(&url, expect).await?;
     if cate == "new" {
         let (ids, pages) = parse_single_grid(&html);
         return Ok((ids, pages.clamp(1, CH_ORDER_MAX_PAGES)));
@@ -1857,7 +1943,7 @@ fn parse_rank_page(html: &str) -> Vec<Value> {
 
 async fn fetch_rank_page(kind: &str) -> Result<Vec<Value>, String> {
     let url = format!("{}/ranks/{kind}/", base());
-    let html = fetch_html(&url).await?;
+    let html = fetch_html(&url, "hg-rank-list").await?;
     Ok(parse_rank_page(&html))
 }
 

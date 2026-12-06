@@ -388,7 +388,7 @@ async function officialHome(ctx) {
   if (hit && Date.now() - hit.at < HOME_TTL) return hit;
 
   const [pageHtml, videos, latest] = await Promise.all([
-    fetchPageHtml(`${key}/`),
+    fetchPageHtml(`${key}/`, "hg-card-grid"),
     apiGet(ctx, "/api/videos?page=1&size=100").catch(() => null),
     apiGet(ctx, "/api/home/latest?page=1&size=100").catch(() => null),
   ]);
@@ -519,48 +519,110 @@ function parseOrderPage(html) {
 }
 
 /**
- * 抓官网 SSR 页面：2 次尝试，仍失败就换镜像线路重抓。
- * 各线路页面内容一致（榜单 / 原创首屏顺序实测相同），单条线路偶发失败时
- * 换一条拿到的还是同一份顺序，才不会回退成接口序、跟官网对不上。
+ * 页面线路缓存：base → { at, host }。
+ *
+ * `hgai10.com` 是「最新地址入口」导航页：首页 200 但 `/original/`、
+ * `/ranks/{kind}/`、`/{cate}/` 全部 404。API 走 edge 信封还能用，页面却抓不到 ——
+ * 于是原创按接口原序、榜单退回接口 20 条，表现就是「排序没生效」。
+ * 所以页面源不能吊死在 base 上，必须自己在镜像里探一条真能出页面的。
  */
-async function fetchPageHtml(url, tries = 2) {
+const PAGE_HOST_TTL = 10 * 60 * 1000;
+const pageHost = new Map();
+
+function pageHostCached(origin) {
+  const hit = pageHost.get(origin);
+  return hit && Date.now() - hit.at < PAGE_HOST_TTL ? hit.host : null;
+}
+
+function rememberPageHost(origin, host) {
+  pageHost.set(origin, { at: Date.now(), host });
+}
+
+/** 把站内 URL 的 origin 换成候选线路，保留 path + query */
+function withOrigin(url, host) {
+  try {
+    const u = new URL(url);
+    return host.replace(/\/+$/, "") + u.pathname + u.search;
+  } catch {
+    return url;
+  }
+}
+
+/** 镜像清单里的业务线路（base 由调用处先试） */
+async function pageHosts() {
+  const cur = net.base().replace(/\/+$/, "");
+  const out = [];
+  try {
+    const list = await lines.mirrors();
+    for (const it of list.items || []) {
+      const h = String(it.url || "").replace(/\/+$/, "");
+      if (!h || h === cur || out.includes(h)) continue;
+      out.push(h);
+      if (out.length >= 6) break;
+    }
+  } catch {
+    /* 镜像清单不可用时只试 base */
+  }
+  return out;
+}
+
+async function tryPage(url, expect, timeout = 20_000) {
+  const res = await net.get(url, timeout, "text/html");
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+  const html = res.body.toString("utf8");
+  if (!html.includes(expect)) throw new Error("页面结构不符");
+  return html;
+}
+
+/**
+ * 抓官网 SSR 页面。`expect` 是页面**必须包含**的结构标记：只判 200 不够，
+ * 导航页/错误页也会 200，解析出来是空的，最后悄悄退回接口序。
+ * 顺序：缓存线路 → 当前线路（2 次）→ 镜像线路并发探测。
+ */
+async function fetchPageHtml(url, expect, tries = 2) {
+  const origin = net.base().replace(/\/+$/, "");
   let last = "页面抓取失败";
+
+  const cached = pageHostCached(origin);
+  if (cached) {
+    for (let i = 0; i < tries; i += 1) {
+      if (i > 0) await new Promise((r) => setTimeout(r, 300));
+      try {
+        return await tryPage(withOrigin(url, cached), expect);
+      } catch (e) {
+        last = e.message;
+      }
+    }
+  }
+
   for (let i = 0; i < tries; i += 1) {
     if (i > 0) await new Promise((r) => setTimeout(r, 300));
     try {
-      const res = await net.get(url, 20_000, "text/html");
-      if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-      return res.body.toString("utf8");
+      const html = await tryPage(url, expect);
+      rememberPageHost(origin, origin);
+      return html;
     } catch (e) {
       last = e.message;
     }
   }
-  try {
-    const u = new URL(url);
-    const path = u.pathname + u.search;
-    const cur = net.base().replace(/\/+$/, "");
-    const list = await lines.mirrors();
-    const hosts = (list.items || [])
-      .map((it) => String(it.url || "").replace(/\/+$/, ""))
-      .filter((h) => h && h !== cur)
-      .slice(0, 2);
-    for (const h of hosts) {
-      try {
-        const res = await net.get(h + path, 20_000, "text/html");
-        if (res.status !== 200) continue;
-        return res.body.toString("utf8");
-      } catch {
-        /* 试下一条 */
-      }
+
+  const hosts = await pageHosts();
+  // 探测用短超时：只想知道"哪条线路能出页面"，不必陪死线路等满 20 秒
+  const results = await Promise.allSettled(
+    hosts.map((h) => tryPage(withOrigin(url, h), expect, 8_000)),
+  );
+  for (let i = 0; i < results.length; i += 1) {
+    if (results[i].status === "fulfilled") {
+      rememberPageHost(origin, hosts[i]);
+      return results[i].value;
     }
-  } catch {
-    /* mirrors 不可用时忽略 */
   }
   throw new Error(last);
 }
 
 async function fetchOrderPage(url) {
-  return parseOrderPage(await fetchPageHtml(url));
+  // 首页也有 data-track-item-id，不能拿它当判据；`data-panel-total` 只有原创/频道列表页才有
+  return parseOrderPage(await fetchPageHtml(url, 'data-panel-total="'));
 }
 
 const origFill = new Map();
@@ -695,7 +757,9 @@ function channelOrderUrl(cate, sub, n) {
 
 /** 抓一页官网顺序；代理隧道偶发 ECONNRESET，重试 + 换线路见 fetchPageHtml */
 async function fetchChannelOrderPage(cate, sub, n) {
-  const html = await fetchPageHtml(net.base() + channelOrderUrl(cate, sub, n));
+  // 新剧是单档整页列表（没有 data-channel-panel），用分页跳转标记区分首页
+  const expect = cate === "new" ? "data-hg-pager-jump" : "data-channel-panel=";
+  const html = await fetchPageHtml(net.base() + channelOrderUrl(cate, sub, n), expect);
   if (cate === "new") return parseSingleGrid(html);
   const p = parsePanel(html, SUB_PANEL[sub] || "hot");
   const per = p.ids.length || 39;
@@ -1021,7 +1085,7 @@ export async function api_rank(args, ctx) {
   if (hit && Date.now() - hit.at < RANK_TTL) return hit.data;
 
   try {
-    const html = await fetchPageHtml(`${net.base()}/ranks/${kind}/`);
+    const html = await fetchPageHtml(`${net.base()}/ranks/${kind}/`, "hg-rank-list");
     const items = parseRankPage(html);
     if (!items.length) throw new Error("榜单页没有可解析的条目");
     const data = { type: kind, items };
